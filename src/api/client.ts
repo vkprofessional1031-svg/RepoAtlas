@@ -39,6 +39,8 @@ export interface ApiGraphNode {
   type: 'frontend' | 'api' | 'service' | 'database' | 'cache' | 'queue' | 'library';
   path: string | null;
   inferred?: boolean;
+  grouped?: boolean;
+  memberFiles?: string[];
   evidence?: string[];
   files: number;
   functions: number;

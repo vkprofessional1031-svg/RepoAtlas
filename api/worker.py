@@ -274,6 +274,8 @@ def process_repository_job(repo_id: str):
                 node_type=node["type"],
                 path=node.get("path"),
                 inferred=bool(node.get("inferred", False)),
+                grouped=bool(node.get("grouped", False)),
+                member_files=node.get("memberFiles", []),
                 evidence=node.get("evidence", []),
                 files_count=node["files"],
                 functions_count=node.get("functions", 0),

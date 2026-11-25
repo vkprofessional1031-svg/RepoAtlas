@@ -10,7 +10,8 @@ from rq import Queue
 from sqlalchemy.orm import Session
 
 from api.db import get_db, init_db
-from api.models import Repository, RepoComponent, RepoEdge, RepoFile
+from api.embeddings import embed_texts, get_embedding_config
+from api.models import Repository, RepoComponent, RepoChunk, RepoEdge, RepoFile
 from api.worker import process_repository_job
 
 load_dotenv()
@@ -143,6 +144,8 @@ def get_repo_graph(repo_id: str, db: Session = Depends(get_db)):
             "type": c.node_type,
             "path": c.path,
             "inferred": bool(c.inferred),
+            "grouped": bool(c.grouped),
+            "memberFiles": c.member_files or [],
             "evidence": c.evidence or [],
             "files": c.files_count,
             "functions": c.functions_count,
@@ -239,4 +242,54 @@ def get_repo_file_content(repo_id: str, path: str = Query(..., description="File
         "functions": file_row.functions_count,
         "content": file_row.content or "",
         "metadata": file_row.metadata_json or {},
+    }
+
+
+@app.get("/repos/{repo_id}/search")
+def search_repo_chunks(
+    repo_id: str,
+    q: str = Query(..., description="Semantic search query"),
+    limit: int = Query(5, ge=1, le=20),
+    db: Session = Depends(get_db),
+):
+    cfg = get_embedding_config()
+    if not cfg["enabled"]:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "embeddings_disabled", "message": "EMBEDDING_API_KEY is not configured."},
+        )
+
+    query_vecs = embed_texts([q])
+    if not query_vecs:
+        raise HTTPException(status_code=500, detail={"code": "embed_failed", "message": "Failed to embed query."})
+
+    qvec = query_vecs[0]
+    distance_col = RepoChunk.embedding.cosine_distance(qvec).label("distance")
+    rows = (
+        db.query(RepoChunk, distance_col)
+        .filter(RepoChunk.repo_id == repo_id, RepoChunk.embedding.is_not(None))
+        .order_by(distance_col.asc())
+        .limit(limit)
+        .all()
+    )
+
+    return {
+        "repo_id": repo_id,
+        "query": q,
+        "provider": cfg["provider"],
+        "model": cfg["model"],
+        "dimension": cfg["dimension"],
+        "results": [
+            {
+                "symbol_name": chunk.symbol_name,
+                "chunk_type": chunk.chunk_type,
+                "file_path": chunk.file_path,
+                "start_line": chunk.start_line,
+                "end_line": chunk.end_line,
+                "component_id": chunk.component_id,
+                "similarity": round(1.0 - float(dist), 4),
+                "preview": chunk.content[:300],
+            }
+            for chunk, dist in rows
+        ],
     }

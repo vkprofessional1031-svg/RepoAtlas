@@ -7,6 +7,8 @@ export interface GraphNode {
   label: string;
   path: string | null;
   inferred?: boolean;
+  grouped?: boolean;
+  memberFiles?: string[];
   evidence?: string[];
   files: number;
   functions?: number;

@@ -43,6 +43,8 @@ class RepoComponent(Base):
     node_type = Column(String(64), nullable=False)  # frontend|api|service|database|cache|queue|library
     path = Column(String(512), nullable=True)
     inferred = Column(Boolean, default=False)
+    grouped = Column(Boolean, default=False)
+    member_files = Column(JSON, default=list)
     evidence = Column(JSON, default=list)
     files_count = Column(Integer, default=0)
     functions_count = Column(Integer, default=0)

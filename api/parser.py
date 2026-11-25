@@ -1,3 +1,4 @@
+import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List
@@ -74,6 +75,28 @@ OTHER_KNOWN_EXTENSIONS = {
     ".dockerfile": "Docker",
 }
 
+PY_ORM_MODULES = {
+    "sqlmodel",
+    "sqlalchemy",
+    "psycopg",
+    "psycopg2",
+    "asyncpg",
+    "peewee",
+    "tortoise",
+    "prisma",
+    "databases",
+}
+
+TS_ORM_MODULES = {
+    "@prisma/client",
+    "drizzle-orm",
+    "typeorm",
+    "sequelize",
+    "kysely",
+    "pg",
+    "postgres",
+}
+
 
 def should_skip_path(rel_parts: tuple[str, ...], filename: str) -> bool:
     for part in rel_parts:
@@ -99,19 +122,24 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str, rel_path:
     db_usage: List[str] = []
     queue_usage: List[str] = []
 
-    def walk(node):
+    def walk(node, in_type_checking=False):
         ntype = node.type
+        if ntype == "if_statement":
+            cond = node.child_by_field_name("condition")
+            if cond and "TYPE_CHECKING" in _node_text(cond, source_bytes):
+                in_type_checking = True
+
         if ntype == "import_statement":
             text = _node_text(node, source_bytes).strip()
             for child in node.children:
                 if child.type == "dotted_name":
                     mod = _node_text(child, source_bytes)
-                    imports.append({"module": mod, "symbols": [mod.split(".")[-1]], "raw": text})
+                    imports.append({"module": mod, "symbols": [mod.split(".")[-1]], "raw": text, "type_only": in_type_checking})
                 elif child.type == "aliased_import":
                     for sub in child.children:
                         if sub.type == "dotted_name":
                             mod = _node_text(sub, source_bytes)
-                            imports.append({"module": mod, "symbols": [mod.split(".")[-1]], "raw": text})
+                            imports.append({"module": mod, "symbols": [mod.split(".")[-1]], "raw": text, "type_only": in_type_checking})
         elif ntype == "import_from_statement":
             text = _node_text(node, source_bytes).strip()
             module_name = ""
@@ -133,7 +161,12 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str, rel_path:
                     elif child.type == "wildcard_import":
                         symbols.append("*")
             if module_name:
-                imports.append({"module": module_name, "symbols": symbols or [module_name.split(".")[-1]], "raw": text})
+                imports.append({
+                    "module": module_name,
+                    "symbols": symbols or [module_name.split(".")[-1]],
+                    "raw": text,
+                    "type_only": in_type_checking,
+                })
 
         elif ntype == "function_definition":
             name_node = node.child_by_field_name("name")
@@ -142,16 +175,13 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str, rel_path:
                 functions.append(fn_name)
                 if not fn_name.startswith("_"):
                     exports.append(fn_name)
-                start_line = node.start_point[0] + 1
-                end_line = node.end_point[0] + 1
-                chunk_src = _node_text(node, source_bytes)[:4000]
                 chunks.append({
                     "file_path": rel_path,
                     "symbol_name": fn_name,
                     "chunk_type": "function",
-                    "start_line": start_line,
-                    "end_line": end_line,
-                    "content": chunk_src,
+                    "start_line": node.start_point[0] + 1,
+                    "end_line": node.end_point[0] + 1,
+                    "content": _node_text(node, source_bytes)[:4000],
                 })
 
         elif ntype == "class_definition":
@@ -161,15 +191,13 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str, rel_path:
                 classes.append(cls_name)
                 if not cls_name.startswith("_"):
                     exports.append(cls_name)
-                start_line = node.start_point[0] + 1
-                end_line = node.end_point[0] + 1
                 cls_text = _node_text(node, source_bytes)
                 chunks.append({
                     "file_path": rel_path,
                     "symbol_name": cls_name,
                     "chunk_type": "class",
-                    "start_line": start_line,
-                    "end_line": end_line,
+                    "start_line": node.start_point[0] + 1,
+                    "end_line": node.end_point[0] + 1,
                     "content": cls_text[:4000],
                 })
                 if any(k in cls_text for k in ("SQLModel", "Base", "DeclarativeBase", "__tablename__", "Field(", "Column(", "Mapped[")):
@@ -199,28 +227,36 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str, rel_path:
                     dec_text = _node_text(child, source_bytes)
                     m = re.search(r"@(?:app|router|api_router|bp|blueprint)\.(get|post|put|delete|patch|route|api_route|websocket_route)\(\s*['\"]([^'\"]*)['\"]", dec_text, re.IGNORECASE)
                     if m:
-                        method = m.group(1).upper()
-                        path_str = m.group(2)
-                        routes.append({"method": method, "path": path_str})
+                        routes.append({"method": m.group(1).upper(), "path": m.group(2)})
 
         for child in node.children:
-            walk(child)
+            walk(child, in_type_checking)
 
     walk(root_node)
 
-    # Also detect Starlette Route('/path', endpoint) patterns
     for m in re.finditer(r"\b(?:Route|WebSocketRoute|Mount)\(\s*['\"]([^'\"]+)['\"]", source_text):
         routes.append({"method": "ROUTE", "path": m.group(1)})
 
-    lower_src = source_text.lower()
-    if any(k in lower_src for k in ("sqlalchemy", "sqlmodel", "session.exec", "session.query", "create_engine", "asyncsession", "psycopg", "asyncpg")):
-        db_usage.append("PostgreSQL")
-    if "prisma" in lower_src:
-        db_usage.append("Prisma")
-    if "redis" in lower_src or "aioredis" in lower_src:
-        db_usage.append("Redis")
-    if any(k in lower_src for k in ("celery", "rq.queue", "from rq import", "dramatiq", "huey", "arq")):
-        queue_usage.append("Task Queue")
+    # Determine DB / Redis / Queue usage strictly from non-type-only imports
+    has_db_client_import = False
+    for imp in imports:
+        if imp.get("type_only"):
+            continue
+        mod_low = imp["module"].lower()
+        syms_low = {s.lower() for s in imp.get("symbols", [])}
+        root_pkg = mod_low.lstrip(".").split(".")[0]
+        if root_pkg in PY_ORM_MODULES or any(mod_low.endswith(sfx) for sfx in (".db", "core.db", "database")):
+            has_db_client_import = True
+            db_usage.append("PostgreSQL")
+        elif ("session" in syms_low or "engine" in syms_low or "sessiondep" in syms_low) and any(
+            k in mod_low for k in ("db", "deps", "database", "sql")
+        ):
+            has_db_client_import = True
+            db_usage.append("PostgreSQL")
+        if root_pkg in ("redis", "aioredis"):
+            db_usage.append("Redis")
+        if root_pkg in ("celery", "rq", "dramatiq", "huey", "arq"):
+            queue_usage.append("Task Queue")
 
     return {
         "imports": imports,
@@ -231,6 +267,7 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str, rel_path:
         "routes": routes,
         "db_models": db_models,
         "db_usage": list(dict.fromkeys(db_usage)),
+        "has_db_client_import": has_db_client_import,
         "queue_usage": list(dict.fromkeys(queue_usage)),
     }
 
@@ -246,31 +283,57 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
     db_usage: List[str] = []
     queue_usage: List[str] = []
 
+    is_dts = rel_path.endswith(".d.ts")
+
     def walk(node):
         ntype = node.type
         if ntype == "import_statement":
             text = _node_text(node, source_bytes).strip()
+            is_stmt_type_only = is_dts or bool(re.match(r"^import\s+type\b", text))
             source_node = node.child_by_field_name("source")
             mod = _node_text(source_node, source_bytes).strip("'\"") if source_node else ""
             if not mod:
                 m = re.search(r"from\s+['\"]([^'\"]+)['\"]", text)
                 if m:
                     mod = m.group(1)
-            syms: List[str] = []
+
+            value_syms: List[str] = []
+            type_syms: List[str] = []
             for m_sym in re.findall(r"\{([^}]+)\}", text):
                 for part in m_sym.split(","):
-                    clean = part.strip().split(" as ")[0].strip()
-                    if clean and clean != "type":
-                        syms.append(clean.replace("type ", "").strip())
-            if not syms and mod:
-                def_m = re.search(r"import\s+([a-zA-Z0-9_$]+)\s+from", text)
+                    raw_part = part.strip()
+                    if not raw_part:
+                        continue
+                    is_sym_type = is_stmt_type_only or raw_part.startswith("type ")
+                    clean = re.sub(r"^type\s+", "", raw_part).split(" as ")[0].strip()
+                    if not clean:
+                        continue
+                    if is_sym_type:
+                        type_syms.append(clean)
+                    else:
+                        value_syms.append(clean)
+
+            if not value_syms and not type_syms and mod:
+                def_m = re.search(r"import\s+(?:type\s+)?([a-zA-Z0-9_$]+)\s+from", text)
                 if def_m:
-                    syms.append(def_m.group(1))
+                    if is_stmt_type_only:
+                        type_syms.append(def_m.group(1))
+                    else:
+                        value_syms.append(def_m.group(1))
+
             if mod:
-                imports.append({"module": mod, "symbols": syms or [mod.split("/")[-1]], "raw": text})
+                all_syms = value_syms or type_syms or [mod.split("/")[-1]]
+                imports.append({
+                    "module": mod,
+                    "symbols": all_syms,
+                    "value_symbols": value_syms,
+                    "type_only": is_stmt_type_only or (not value_syms and bool(type_syms)),
+                    "raw": text,
+                })
 
         elif ntype == "export_statement":
             text = _node_text(node, source_bytes)
+            is_stmt_type_only = is_dts or bool(re.match(r"^export\s+type\b", text.strip()))
             source_node = node.child_by_field_name("source")
             mod = _node_text(source_node, source_bytes).strip("'\"") if source_node else ""
             if not mod:
@@ -284,7 +347,13 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
                         clean = part.strip().split(" as ")[0].replace("type ", "").strip()
                         if clean:
                             syms.append(clean)
-                imports.append({"module": mod, "symbols": syms or [mod.split("/")[-1]], "raw": text})
+                imports.append({
+                    "module": mod,
+                    "symbols": syms or [mod.split("/")[-1]],
+                    "value_symbols": [] if is_stmt_type_only else syms,
+                    "type_only": is_stmt_type_only,
+                    "raw": text,
+                })
             for m in re.finditer(r"export\s+(?:default\s+)?(?:async\s+)?(?:function|const|let|var|class|interface|type)\s+([a-zA-Z0-9_$]+)", text):
                 exports.append(m.group(1))
 
@@ -339,7 +408,6 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
 
     walk(root_node)
 
-    # Detect Express / Next / tRPC / API routes
     for m in re.finditer(r"\b(?:app|router)\.(get|post|put|delete|patch)\(\s*['\"`]([^'\"`]+)['\"`]", source_text):
         routes.append({"method": m.group(1).upper(), "path": m.group(2)})
     for m in re.finditer(r"export\s+async\s+function\s+(GET|POST|PUT|DELETE|PATCH)\b", source_text):
@@ -348,18 +416,36 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
         if rel_path.endswith((".tsx", ".jsx", ".ts")) and Path(rel_path).stem in ("page", "route", "layout"):
             routes.append({"method": "ROUTE", "path": f"/{Path(rel_path).parent}"})
 
-    # Detect Drizzle / Prisma schema tables in TS/JS
     for m in re.finditer(r"(?:pgTable|mysqlTable|sqliteTable)\(\s*['\"]([^'\"]+)['\"]", source_text):
         tname = m.group(1)
         db_models.append({"name": tname, "class_name": tname.title(), "fields": ["id · uuid · PK", "created_at · timestamp"]})
 
-    lower_src = source_text.lower()
-    if any(k in lower_src for k in ("@prisma/client", "prismaclient", "db.user.", "db.post.", "drizzle-orm", "pgtable", "kysely", "typeorm")):
-        db_usage.append("PostgreSQL")
-    if any(k in lower_src for k in ("ioredis", "@upstash/redis", "createclient({ url: process.env.redis")):
-        db_usage.append("Redis")
-    if any(k in lower_src for k in ("bullmq", "inngest", "qstash", "amqplib")):
-        queue_usage.append("Task Queue")
+    # Determine DB / Redis / Queue usage strictly from non-type-only imports of the DB client or ORM runtime
+    has_db_client_import = False
+    for imp in imports:
+        if imp.get("type_only"):
+            continue
+        mod_low = imp["module"].lower()
+        val_syms = imp.get("value_symbols", imp.get("symbols", []))
+        val_syms_low = {s.lower() for s in val_syms}
+        # Skip PascalCase-only imports from @prisma/client (e.g. `import { Post, User } from "@prisma/client"` are generated model types; `PrismaClient` is the runtime client)
+        if mod_low == "@prisma/client":
+            if "prismaclient" in val_syms_low or "prisma" in val_syms_low:
+                has_db_client_import = True
+                db_usage.append("PostgreSQL")
+        elif any(mod_low == orm or mod_low.startswith(orm + "/") for orm in TS_ORM_MODULES):
+            has_db_client_import = True
+            db_usage.append("PostgreSQL")
+        elif any(
+            mod_low.endswith(sfx) or f"{sfx}/" in mod_low
+            for sfx in ("/db", "/prisma", "/database", "lib/db", "server/db")
+        ) and ("db" in val_syms_low or "prisma" in val_syms_low or "pool" in val_syms_low or "client" in val_syms_low):
+            has_db_client_import = True
+            db_usage.append("PostgreSQL")
+        if mod_low in ("ioredis", "redis", "@upstash/redis"):
+            db_usage.append("Redis")
+        if mod_low in ("bullmq", "inngest", "@upstash/qstash", "amqplib"):
+            queue_usage.append("Task Queue")
 
     return {
         "imports": imports,
@@ -370,6 +456,7 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
         "routes": routes,
         "db_models": db_models,
         "db_usage": list(dict.fromkeys(db_usage)),
+        "has_db_client_import": has_db_client_import,
         "queue_usage": list(dict.fromkeys(queue_usage)),
     }
 
@@ -433,7 +520,7 @@ def parse_file(file_path: Path, rel_path: str) -> Dict[str, Any]:
         if file_path.name.lower().startswith("dockerfile"):
             lang_name = "Docker"
         prisma_models = parse_prisma_schema(text) if ext == ".prisma" else []
-        db_usage = ["PostgreSQL"] if (ext == ".prisma" and "postgresql" in text.lower()) or (ext == ".sql") else []
+        is_db_schema = bool(prisma_models) or ext == ".sql"
         return {
             "path": rel_path,
             "size": size,
@@ -447,6 +534,7 @@ def parse_file(file_path: Path, rel_path: str) -> Dict[str, Any]:
             "chunks": [],
             "routes": [],
             "db_models": prisma_models,
-            "db_usage": db_usage,
+            "db_usage": ["PostgreSQL"] if is_db_schema else [],
+            "has_db_client_import": is_db_schema,
             "queue_usage": [],
         }

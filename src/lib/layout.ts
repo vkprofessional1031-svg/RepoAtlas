@@ -79,10 +79,21 @@ export function repositoryName(value: string) {
   }
 }
 
-export function nodeSubtext(node: { path: string | null; inferred?: boolean; evidence?: string[]; files: number }): string {
-  if (node.inferred || node.path === null) {
+export function nodeSubtext(node: {
+  path: string | null;
+  inferred?: boolean;
+  grouped?: boolean;
+  memberFiles?: string[];
+  evidence?: string[];
+  files: number;
+}): string {
+  if (node.inferred) {
     const count = node.evidence?.length || node.files || 1;
     return `Inferred from ${count} file${count === 1 ? '' : 's'}`;
+  }
+  if (node.grouped || node.path === null) {
+    const count = node.memberFiles?.length || node.files || 1;
+    return `Grouped from ${count} file${count === 1 ? '' : 's'}`;
   }
   return node.path;
 }

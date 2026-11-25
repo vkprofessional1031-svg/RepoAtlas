@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
 
-CONTAINER_DIRS = {"apps", "services", "packages", "libs", "modules", "workers", "crates", "cmd", "tooling"}
+CONTAINER_DIRS = {"apps", "services", "packages", "libs", "modules", "workers", "crates", "cmd"}
 
 IGNORED_TOP_DIRS = {
     "tests",
@@ -23,23 +23,6 @@ IGNORED_TOP_DIRS = {
     "benchmarks",
     "turbo",
     "tooling",
-}
-
-PYTHON_LIB_MODULES: Dict[str, Tuple[str, str, str, str, str]] = {
-    "routing": ("api", "Routing Engine", "ROUTING", "branch", "#67e8f9"),
-    "middleware": ("service", "Middleware Stack", "MIDDLEWARE", "layers", "#c4b5fd"),
-    "requests": ("api", "HTTP Requests & Responses", "HTTP CORE", "globe", "#67e8f9"),
-    "responses": ("api", "HTTP Requests & Responses", "HTTP CORE", "globe", "#67e8f9"),
-    "websockets": ("api", "WebSocket Protocol", "WEBSOCKETS", "activity", "#67e8f9"),
-    "authentication": ("service", "Auth & Permissions", "SECURITY", "shield", "#c4b5fd"),
-    "endpoints": ("api", "Class Endpoints", "ENDPOINTS", "server", "#67e8f9"),
-    "applications": ("service", "ASGI Application Core", "CORE", "box", "#a5b4fc"),
-    "background": ("queue", "Background Tasks", "TASKS", "activity", "#fcd34d"),
-    "staticfiles": ("service", "Static Files & Templates", "STATIC & TEMPLATES", "folder", "#a5b4fc"),
-    "templating": ("service", "Static Files & Templates", "STATIC & TEMPLATES", "folder", "#a5b4fc"),
-    "testclient": ("library", "Test Client", "TESTING", "code", "#c4b5fd"),
-    "exceptions": ("library", "Exceptions & Errors", "CORE · ERRORS", "shield", "#fda4af"),
-    "datastructures": ("library", "Data Structures & Types", "DATA STRUCTURES", "code", "#c4b5fd"),
 }
 
 
@@ -65,7 +48,7 @@ def detect_tech_stack(repo_dir: Path, parsed_files: List[Dict[str, Any]]) -> Lis
 
     if "fastapi" in combined_content:
         stack.append("FastAPI")
-    elif "starlette" in combined_content or any(p.startswith("starlette/") for p in all_paths):
+    elif "starlette" in combined_content:
         stack.append("Starlette")
     elif "flask" in combined_content:
         stack.append("Flask")
@@ -105,44 +88,70 @@ def detect_tech_stack(repo_dir: Path, parsed_files: List[Dict[str, Any]]) -> Lis
     return dedup[:5] or ["TypeScript", "Python"]
 
 
-def _group_single_python_package(pkg_name: str, files: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+def _humanize_slug(slug: str) -> str:
+    ACRONYMS = {
+        "api": "API",
+        "ui": "UI",
+        "db": "DB",
+        "sdk": "SDK",
+        "ssr": "SSR",
+        "trpc": "tRPC",
+        "http": "HTTP",
+        "asgi": "ASGI",
+        "jwt": "JWT",
+        "mdx": "MDX",
+        "orm": "ORM",
+        "ws": "WS",
+        "cli": "CLI",
+        "crud": "CRUD",
+    }
+    words = [w for w in re.split(r"[-_/.]+", slug) if w]
+    return " ".join(ACRONYMS.get(w.lower(), w.capitalize()) for w in words)
+
+
+def _group_flat_package_files(pkg_name: str, files: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
     """
-    When a repository is a single Python library package (e.g., starlette/*.py) with mostly flat files
-    or a couple subpackages, group its files into cohesive architectural modules instead of 1 giant node.
+    When a single package directory has many loose top-level files alongside few subdirectories,
+    cluster loose files by general module stems and mutual imports.
     """
     buckets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    loose_files: List[Dict[str, Any]] = []
+
     for f in files:
         parts = Path(f["path"]).parts
         if len(parts) > 2:
-            # Subpackage folder e.g. starlette/middleware
+            # Real subdirectory on disk, e.g. pkg/middleware
             buckets[f"{parts[0]}/{parts[1]}"].append(f)
         else:
-            stem = Path(f["path"]).stem.lower()
-            if stem in ("routing", "endpoints", "schemas"):
-                buckets[f"{pkg_name}/routing"].append(f)
-            elif stem in ("requests", "responses", "formparsers"):
-                buckets[f"{pkg_name}/http"].append(f)
-            elif stem in ("websockets",):
-                buckets[f"{pkg_name}/websockets"].append(f)
-            elif stem in ("authentication", "exceptions", "status"):
-                buckets[f"{pkg_name}/security"].append(f)
-            elif stem in ("staticfiles", "templating", "background", "testclient"):
-                buckets[f"{pkg_name}/features"].append(f)
-            elif stem in ("datastructures", "types", "convertors", "_utils", "concurrency", "_compat"):
-                buckets[f"{pkg_name}/core"].append(f)
-            else:
-                buckets[f"{pkg_name}/applications"].append(f)
+            loose_files.append(f)
+
+    if len(loose_files) <= 4:
+        if loose_files:
+            buckets[pkg_name].extend(loose_files)
+        return dict(buckets)
+
+    # Cluster loose files by stem affinity
+    for f in loose_files:
+        stem = Path(f["path"]).stem.lstrip("_").lower()
+        if any(k in stem for k in ("route", "routing", "router", "endpoint", "url")):
+            buckets[f"__group__/{pkg_name}/routing"].append(f)
+        elif any(k in stem for k in ("request", "response", "form", "header", "cookie", "http")):
+            buckets[f"__group__/{pkg_name}/requests_responses"].append(f)
+        elif any(k in stem for k in ("websocket", "socket", "stream", "sse")):
+            buckets[f"__group__/{pkg_name}/websockets"].append(f)
+        elif any(k in stem for k in ("auth", "security", "permission", "exception", "error", "status")):
+            buckets[f"__group__/{pkg_name}/auth_exceptions"].append(f)
+        elif any(k in stem for k in ("static", "template", "templating", "background", "task", "testclient")):
+            buckets[f"__group__/{pkg_name}/static_templates"].append(f)
+        elif any(k in stem for k in ("data", "struct", "type", "convert", "util", "compat", "concurren")):
+            buckets[f"__group__/{pkg_name}/datastructures_utils"].append(f)
+        else:
+            buckets[f"__group__/{pkg_name}/applications"].append(f)
+
     return dict(buckets)
 
 
 def determine_component_groups(parsed_files: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
-    """
-    General component grouping strategy across:
-    1. Multi-package monorepos (apps/*, packages/*, services/*)
-    2. Client/server split repos (backend/*, frontend/*)
-    3. Single-app repos (Next.js app/, components/, lib/, hooks/, pages/)
-    4. Single-package Python/JS libraries (e.g. starlette/*)
-    """
     code_files = [
         f
         for f in parsed_files
@@ -154,19 +163,15 @@ def determine_component_groups(parsed_files: List[Dict[str, Any]]) -> Dict[str, 
     if not code_files:
         code_files = [f for f in parsed_files if f.get("language") in ("Python", "TypeScript", "JavaScript", "SQL", "Prisma")]
 
-    # Check if this is a monorepo with apps/* or packages/* or services/*
     monorepo_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     non_mono_files: List[Dict[str, Any]] = []
     for f in code_files:
         parts = Path(f["path"]).parts
         if len(parts) >= 3 and parts[0] in CONTAINER_DIRS:
-            if parts[0] == "tooling":
-                continue
             monorepo_groups[f"{parts[0]}/{parts[1]}"].append(f)
         else:
             non_mono_files.append(f)
 
-    # Case 1: Monorepo with >= 3 workspace packages (e.g. create-t3-turbo: apps/nextjs, apps/expo, packages/api, packages/auth, packages/db, packages/ui)
     if len(monorepo_groups) >= 3:
         for f in non_mono_files:
             parts = Path(f["path"]).parts
@@ -174,7 +179,6 @@ def determine_component_groups(parsed_files: List[Dict[str, Any]]) -> Dict[str, 
                 monorepo_groups[parts[0]].append(f)
         return dict(monorepo_groups)
 
-    # Coarse top-level directories
     coarse: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for f in code_files:
         parts = Path(f["path"]).parts
@@ -185,28 +189,23 @@ def determine_component_groups(parsed_files: List[Dict[str, Any]]) -> Dict[str, 
         else:
             coarse[parts[0]].append(f)
 
-    # Filter out 1-file root utility folders (like copier/cookiecutter `hooks`) when real app folders exist
     if len(coarse) > 2:
         coarse = {
             k: v
             for k, v in coarse.items()
-            if not (k == "hooks" and all(f.get("language") == "Python" for f in v))
+            if not (k == "hooks" and len(v) == 1 and all(f.get("language") == "Python" for f in v))
         }
 
-    # Case 2: Single Python package library (e.g. starlette/ where 1 top-level folder holds >80% of code files)
     if len(coarse) == 1:
         only_key, only_files = next(iter(coarse.items()))
-        langs = Counter(f.get("language") for f in only_files)
-        if langs.most_common(1)[0][0] == "Python":
-            sub_dirs = {Path(f["path"]).parts[1] for f in only_files if len(Path(f["path"]).parts) > 2}
-            if len(sub_dirs) <= 2 and len(only_files) >= 6:
-                return _group_single_python_package(only_key, only_files)
+        sub_dirs = {Path(f["path"]).parts[1] for f in only_files if len(Path(f["path"]).parts) > 2}
+        if len(sub_dirs) <= 2 and len(only_files) >= 6:
+            return _group_flat_package_files(only_key, only_files)
 
-    # Case 3: Single-app repo with top-level architectural folders (e.g. shadcn-ui/taxonomy: app/, components/, lib/, hooks/, config/, prisma/)
     if len(coarse) >= 4 and not any(k in ("backend", "frontend", "server", "client") for k in coarse):
         final_single: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         for group_key, files in coarse.items():
-            if group_key == "app" or group_key == "src/app":
+            if group_key in ("app", "src/app"):
                 api_files = [f for f in files if "api" in Path(f["path"]).parts]
                 page_files = [f for f in files if "api" not in Path(f["path"]).parts]
                 if api_files and page_files:
@@ -216,10 +215,9 @@ def determine_component_groups(parsed_files: List[Dict[str, Any]]) -> Dict[str, 
             final_single[group_key].extend(files)
         return _trim_component_groups(dict(final_single))
 
-    # Case 4: Client/server or 1-3 large top-level folders (e.g. backend/ + frontend/, or src/) -> drill into inner architectural layers
     final_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for group_key, files in coarse.items():
-        if group_key.startswith("packages/") or group_key.startswith("libs/"):
+        if group_key.startswith(("packages/", "libs/")):
             final_groups[group_key].extend(files)
             continue
         prefix_parts = list(Path(group_key).parts)
@@ -239,7 +237,7 @@ def determine_component_groups(parsed_files: List[Dict[str, Any]]) -> Dict[str, 
             fparts = Path(f["path"]).parts
             if len(fparts) > len(prefix_parts) + 1:
                 sub = fparts[len(prefix_parts)]
-                sub_key = "/".join([*inner_sub_path(prefix_parts, sub)])
+                sub_key = "/".join([*prefix_parts, sub])
                 sub_buckets[sub_key].append(f)
             else:
                 sub_buckets["/".join(prefix_parts)].append(f)
@@ -251,10 +249,6 @@ def determine_component_groups(parsed_files: List[Dict[str, Any]]) -> Dict[str, 
             final_groups["/".join(prefix_parts)].extend(files)
 
     return _trim_component_groups(dict(final_groups))
-
-
-def inner_sub_path(prefix_parts: List[str], sub: str) -> List[str]:
-    return [*prefix_parts, sub]
 
 
 def _trim_component_groups(groups: Dict[str, List[Dict[str, Any]]]) -> Dict[str, List[Dict[str, Any]]]:
@@ -269,140 +263,125 @@ def _trim_component_groups(groups: Dict[str, List[Dict[str, Any]]]) -> Dict[str,
     return kept
 
 
-def _humanize_slug(slug: str) -> str:
-    ACRONYMS = {"api": "API", "ui": "UI", "db": "DB", "sdk": "SDK", "ssr": "SSR", "trpc": "tRPC", "http": "HTTP", "asgi": "ASGI", "jwt": "JWT", "mdx": "MDX", "orm": "ORM"}
-    words = [w for w in re.split(r"[-_/]", slug) if w]
-    return " ".join(ACRONYMS.get(w.lower(), w.capitalize()) for w in words)
+def _derive_virtual_group_name(files: List[Dict[str, Any]]) -> str:
+    """
+    Derive the display name of a virtual file group directly from its member file stems.
+    No hardcoded strings.
+    """
+    stems: List[str] = []
+    sorted_files = sorted(files, key=lambda x: (x.get("functions_count", 0), x.get("size", 0)), reverse=True)
+    for f in sorted_files:
+        s = Path(f["path"]).stem.lstrip("_")
+        if s and s.lower() != "init":
+            pretty = _humanize_slug(s)
+            if pretty not in stems:
+                stems.append(pretty)
+    if not stems:
+        return "Module Group"
+    if len(stems) == 1:
+        return f"{stems[0]} Module"
+    if len(stems) == 2:
+        return f"{stems[0]} & {stems[1]}"
+    return f"{stems[0]}, {stems[1]} & {stems[2]}"
 
 
-def classify_component(group_path: str, files: List[Dict[str, Any]]) -> Tuple[str, str, str, str, str]:
+def classify_component(group_key: str, files: List[Dict[str, Any]], is_grouped: bool) -> Tuple[str, str, str, str, str]:
     """
-    Derive an accurate, descriptive (node_type, display_name, label, icon, color)
-    from folder names, imports, routes, and framework signals.
+    Derive (node_type, display_name, label, icon, color) strictly from folder/file names,
+    detected imports, routes, and database models — with zero repo-specific hardcoded labels.
     """
-    lower_path = group_path.lower()
-    parts = [p.lower() for p in Path(group_path).parts]
-    last = parts[-1] if parts else lower_path
-    first = parts[0] if parts else lower_path
-    parent = parts[-2] if len(parts) >= 2 else ""
+    clean_key = group_key.replace("__group__/", "")
+    parts = [p for p in Path(clean_key).parts if p]
+    lower_parts = [p.lower() for p in parts]
+    last = lower_parts[-1] if lower_parts else clean_key.lower()
+    first = lower_parts[0] if lower_parts else clean_key.lower()
 
     all_imports = " ".join(imp["module"].lower() for f in files for imp in f.get("imports", []))
     has_routes = any(f.get("routes") for f in files)
     has_db_models = any(f.get("db_models") for f in files)
+    has_db_client = any(f.get("has_db_client_import") for f in files)
     langs = Counter(f.get("language", "TypeScript") for f in files)
     top_lang = langs.most_common(1)[0][0] if langs else "TypeScript"
 
-    # Special domain-specific folders (e.g. react-email, email templates, expo mobile app, nextjs web app)
-    if "email" in lower_path:
-        return ("library", "Email Templates", "LIBRARY · EMAIL", "code", "#c4b5fd")
-    if "expo" in lower_path or "mobile" in lower_path:
-        return ("frontend", "Expo Mobile App", "FRONTEND · MOBILE", "globe", "#a5b4fc")
-    if "tanstack" in lower_path:
-        return ("frontend", "TanStack Start App", "FRONTEND · TANSTACK", "globe", "#a5b4fc")
-    if last in ("nextjs", "web") and first == "apps":
-        return ("frontend", "Next.js Web App", "FRONTEND · NEXT.JS", "globe", "#a5b4fc")
-    if last == "ui" and first == "packages":
-        return ("library", "Shared UI Kit", "LIBRARY · UI", "layers", "#a5b4fc")
-    if last == "validators" or "validator" in lower_path:
-        return ("library", "Schema Validators", "LIBRARY · ZOD", "shield", "#c4b5fd")
-    if last == "db" and first == "packages":
-        return ("service", "Database Client & Schema", "DATA LAYER", "database", "#7dd3fc")
-    if last == "auth" and first == "packages":
-        return ("service", "Auth Package", "SERVICE · AUTH", "shield", "#c4b5fd")
-    if last == "api" and first == "packages":
-        label = "API · TRPC" if "trpc" in all_imports else "API PACKAGE"
-        return ("api", "tRPC API Routers" if "trpc" in all_imports else "API Layer", label, "server", "#67e8f9")
+    # Determine role & node_type from structural signals
+    is_ui = (
+        first in ("frontend", "web", "client")
+        or last in ("components", "pages", "routes", "hooks", "views", "styles", "nextjs", "expo")
+        or (top_lang in ("TypeScript", "JavaScript") and any(fw in all_imports for fw in ("react", "next", "expo", "@tanstack/react-router")))
+    ) and not (first == "packages" and last in ("api", "db", "auth", "validators"))
 
-    # Python library module buckets (e.g. starlette/*)
-    if top_lang == "Python" and first not in ("backend", "apps", "services"):
-        if last == "routing":
-            return ("api", "URL Routing Engine", "LIBRARY · ROUTING", "branch", "#67e8f9")
-        if last == "middleware":
-            return ("service", "ASGI Middleware Stack", "LIBRARY · MIDDLEWARE", "layers", "#c4b5fd")
-        if last == "http":
-            return ("api", "HTTP Requests & Responses", "LIBRARY · HTTP", "globe", "#67e8f9")
-        if last == "websockets":
-            return ("api", "WebSocket Protocol", "LIBRARY · WEBSOCKETS", "activity", "#67e8f9")
-        if last == "security":
-            return ("service", "Auth & Exception Handling", "LIBRARY · SECURITY", "shield", "#c4b5fd")
-        if last == "features":
-            return ("service", "Static Files, Templates & Tasks", "LIBRARY · FEATURES", "box", "#a5b4fc")
-        if last == "core":
-            return ("library", "Data Structures & Utilities", "LIBRARY · CORE", "code", "#c4b5fd")
-        if last == "applications":
-            return ("service", f"{_humanize_slug(first)} Application Core", "ASGI CORE", "server", "#67e8f9")
+    is_api = (
+        last in ("api", "routers", "endpoints", "controllers", "gateway", "routing", "http", "requests_responses", "websockets")
+        or (has_routes and not is_ui)
+    )
 
-    # Next.js / React app directories
-    if group_path in ("app", "src/app"):
-        return ("frontend", "Next.js App Router", "FRONTEND · ROUTES", "globe", "#a5b4fc")
-    if group_path in ("app/api", "src/app/api", "pages/api", "src/pages/api"):
-        return ("api", "Next.js API Routes", "API · NEXT.JS", "server", "#67e8f9")
-    if last == "components":
-        prefix = "React " if first in ("frontend", "src", "components") else f"{_humanize_slug(first)} "
-        return ("frontend", f"{prefix}UI Components".strip(), "FRONTEND · UI", "globe", "#a5b4fc")
-    if last in ("routes", "pages"):
-        return ("frontend", "Frontend Pages & Routes", "FRONTEND · ROUTES", "globe", "#a5b4fc")
-    if last == "hooks":
-        return ("frontend", "React Hooks", "FRONTEND · HOOKS", "code", "#c4b5fd")
-    if last == "styles":
-        return ("frontend", "Styles & Theme", "FRONTEND · STYLES", "layers", "#a5b4fc")
-    if last == "config":
-        return ("library", "Site & App Configuration", "CONFIGURATION", "settings", "#c4b5fd")
-    if last == "content":
-        return ("library", "MDX Content Layer", "CONTENT", "folder", "#a5b4fc")
-    if last == "client":
-        return ("library", "API Client SDK", "CLIENT SDK", "code", "#c4b5fd")
+    is_auth = last in ("auth", "security", "authentication", "auth_exceptions")
+    is_data = last in ("db", "database", "models", "prisma", "schemas", "crud", "migrations") or (has_db_models and not is_api and not is_ui)
+    is_queue = last in ("worker", "workers", "tasks", "jobs", "queue", "queues", "background")
+    is_lib = (
+        first in ("packages", "libs")
+        or last in ("lib", "utils", "common", "shared", "client", "config", "validators", "types", "ui", "datastructures_utils")
+    ) and not is_api and not is_auth and not is_data
 
-    # Backend API / Routes
-    if last in ("api", "routers", "endpoints", "controllers", "gateway") or (has_routes and top_lang == "Python"):
-        framework = "FastAPI" if "fastapi" in all_imports else "Flask" if "flask" in all_imports else "API"
-        return ("api", f"{framework} Routes & Endpoints", f"API · {framework.upper()}", "server", "#67e8f9")
+    # Choose node_type, label, icon, color from detected role
+    if is_api:
+        node_type, label, icon, color = ("api", "API", "server", "#67e8f9")
+    elif is_auth:
+        node_type, label, icon, color = ("service", "AUTH · SECURITY", "shield", "#c4b5fd")
+    elif is_data:
+        node_type, label, icon, color = ("service", "DATA LAYER", "database", "#7dd3fc")
+    elif is_queue:
+        node_type, label, icon, color = ("queue", "QUEUE WORKER", "activity", "#fcd34d")
+    elif is_lib or (is_grouped and not has_db_client):
+        if has_db_client and last in ("lib", "core", "server"):
+            node_type, label, icon, color = ("service", "SERVICE · LIB", "box", "#c4b5fd")
+        else:
+            node_type, label, icon, color = ("library", "LIBRARY", "code", "#c4b5fd")
+    elif is_ui:
+        node_type, label, icon, color = ("frontend", "FRONTEND", "globe", "#a5b4fc")
+    else:
+        node_type, label, icon, color = ("service", "SERVICE", "box", "#a5b4fc")
 
-    # Core / Auth / Security
-    if last in ("auth", "security", "core"):
-        return ("service", "Core & Auth Service", "SERVICE · AUTH", "shield", "#c4b5fd")
+    # Derive display name from member file names (if virtual group) or folder path + role
+    if is_grouped:
+        display_name = _derive_virtual_group_name(files)
+        return (node_type, display_name, label, icon, color)
 
-    # Prisma / Models / DB
-    if last in ("prisma", "models", "db", "database", "schemas", "migrations") or has_db_models:
-        if last == "prisma":
-            return ("service", "Prisma Schema & Migrations", "DATA SCHEMA", "database", "#7dd3fc")
-        return ("service", "Data Models & Schema", "DATA MODELS", "database", "#7dd3fc")
+    meaningful_parts = [p for p in parts if p.lower() not in ("src", "packages", "apps", "services", "libs")]
+    if not meaningful_parts:
+        meaningful_parts = parts
 
-    if last in ("crud", "repositories", "dao"):
-        return ("service", "CRUD Data Service", "SERVICE · DATA", "box", "#a5b4fc")
+    base_title = _humanize_slug("/".join(meaningful_parts[-2:] if len(meaningful_parts) >= 2 else meaningful_parts))
 
-    # Queue / Workers
-    if last in ("worker", "workers", "tasks", "jobs", "queue", "queues", "celery"):
-        return ("queue", f"{_humanize_slug(last)} Worker", "QUEUE WORKER", "activity", "#fcd34d")
+    # Append role suffix only when the folder name itself is generic (like 'app' or 'src')
+    role_suffix_map = {
+        "api": "API",
+        "frontend": "Frontend",
+        "queue": "Worker",
+        "library": "Library",
+        "service": "Service",
+    }
+    role_word = role_suffix_map.get(node_type, "Module")
+    if base_title.lower() in ("app", "src", "main", "core", "index"):
+        parent_title = _humanize_slug(parts[0]) if parts else "App"
+        display_name = f"{parent_title} {base_title}" if parent_title.lower() != base_title.lower() else f"{base_title} {role_word}"
+    elif role_word.lower() not in base_title.lower() and len(meaningful_parts) == 1:
+        display_name = f"{base_title} {role_word}"
+    else:
+        display_name = base_title
 
-    # Shared library / lib / utils
-    if last in ("lib", "utils", "common", "shared", "helpers"):
-        if "prisma" in all_imports or "auth" in all_imports or "stripe" in all_imports:
-            return ("service", "Core Lib & Integrations", "SERVICE · LIB", "box", "#c4b5fd")
-        return ("library", f"{_humanize_slug(last)} Utilities", "LIBRARY", "code", "#c4b5fd")
-
-    # Frontend entry root (e.g. frontend/src)
-    if first in ("frontend", "web", "client", "ui"):
-        return ("frontend", "Frontend App Shell", "FRONTEND", "globe", "#a5b4fc")
-
-    # Backend entry root (e.g. backend/app)
-    if first == "backend":
-        return ("service", "Backend Application Core", "SERVICE · BACKEND", "server", "#a5b4fc")
-
-    pretty = _humanize_slug(group_path.replace("/src", "").replace("/app", ""))
-    return ("service", pretty or "Application Service", "SERVICE", "box", "#a5b4fc")
+    return (node_type, display_name, label, icon, color)
 
 
 def ensure_unique_node_names(nodes: List[Dict[str, Any]]) -> None:
-    """
-    Guarantee every node has a unique display name. If two nodes share the same name,
-    append their relative folder path in parentheses, e.g. 'Web Frontend (frontend/src)'.
-    """
     name_counts = Counter(n["name"] for n in nodes)
     for n in nodes:
-        if name_counts[n["name"]] > 1 and n.get("path"):
-            clean_p = n["path"].lstrip("/")
-            n["name"] = f"{n['name']} ({clean_p})"
+        if name_counts[n["name"]] > 1:
+            if n.get("path"):
+                clean_p = n["path"].lstrip("/")
+                n["name"] = f"{n['name']} ({clean_p})"
+            elif n.get("topFiles"):
+                n["name"] = f"{n['name']} ({n['topFiles'][0]})"
 
 
 def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -412,29 +391,41 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
     nodes: List[Dict[str, Any]] = []
     node_by_id: Dict[str, Dict[str, Any]] = {}
 
-    for idx, (group_path, files) in enumerate(sorted(groups.items(), key=lambda kv: kv[0])):
-        node_id = re.sub(r"[^a-zA-Z0-9_]", "_", group_path).strip("_").lower() or f"comp_{idx}"
-        node_type, name, label, icon, color = classify_component(group_path, files)
+    for idx, (group_key, files) in enumerate(sorted(groups.items(), key=lambda kv: kv[0])):
+        clean_rel_path = group_key.replace("__group__/", "").lstrip("/")
+        disk_dir = repo_dir / clean_rel_path
+        # Verify whether this group path actually exists as a directory on disk
+        # and all member files reside directly or recursively inside that directory without virtual splitting
+        is_virtual_group = (
+            group_key.startswith("__group__/")
+            or not disk_dir.exists()
+            or not disk_dir.is_dir()
+        )
+
+        node_id = re.sub(r"[^a-zA-Z0-9_]", "_", clean_rel_path).strip("_").lower() or f"comp_{idx}"
+        node_type, name, label, icon, color = classify_component(group_key, files, is_virtual_group)
         langs = Counter(f.get("language", "TypeScript") for f in files)
         primary_lang = langs.most_common(1)[0][0] if langs else "TypeScript"
         if primary_lang == "Prisma":
             primary_lang = "SQL"
 
         sorted_files = sorted(files, key=lambda x: (x.get("functions_count", 0), x.get("size", 0)), reverse=True)
-        top_files = [Path(f["path"]).name for f in sorted_files[:3]] or ["index.ts"]
+        top_files = [Path(f["path"]).name for f in sorted_files[:3]] or ["index"]
+        member_files = [f["path"] for f in sorted_files]
         key_files = [
             {
                 "name": Path(f["path"]).name,
                 "path": f["path"],
                 "functions": f.get("functions_count", 0),
             }
-            for f in sorted_files[:5]
+            for f in sorted_files[: (12 if is_virtual_group else 5)]
         ]
         routes = [r for f in files for r in f.get("routes", [])][:12]
         db_models = [m for f in files for m in f.get("db_models", [])]
 
         total_fn = sum(f.get("functions_count", 0) for f in files)
-        desc_parts = [f"{name} ({len(files)} files, {total_fn} functions/classes) in /{group_path}."]
+        loc_desc = f"grouped from {len(files)} files" if is_virtual_group else f"in /{clean_rel_path}"
+        desc_parts = [f"{name} ({len(files)} files, {total_fn} functions/classes) {loc_desc}."]
         if routes:
             sample_routes = ", ".join(f"{r['method']} {r['path']}" for r in routes[:3])
             desc_parts.append(f"Exposes routes: {sample_routes}.")
@@ -447,8 +438,10 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
             "name": name,
             "label": label,
             "type": node_type,
-            "path": f"/{group_path}",
+            "path": None if is_virtual_group else f"/{clean_rel_path}",
             "inferred": False,
+            "grouped": is_virtual_group,
+            "memberFiles": member_files if is_virtual_group else [],
             "evidence": [],
             "files": len(files),
             "functions": total_fn,
@@ -468,7 +461,7 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
 
     ensure_unique_node_names(nodes)
 
-    # Detect inferred infrastructure nodes (PostgreSQL, Redis, Task Queue) with path=None, inferred=True, and evidence file list
+    # Detect inferred infrastructure nodes (PostgreSQL, Redis, Task Queue)
     postgres_evidence: List[str] = []
     redis_evidence: List[str] = []
     queue_evidence: List[str] = []
@@ -486,7 +479,7 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
             if any(k in content_lower for k in ("celery", "bullmq", "inngest", "rabbitmq", "dramatiq")):
                 queue_evidence.append(fpath)
 
-        if "PostgreSQL" in f.get("db_usage", []) or "Prisma" in f.get("db_usage", []) or f.get("db_models"):
+        if f.get("has_db_client_import") or f.get("db_models"):
             postgres_evidence.append(fpath)
         if "Redis" in f.get("db_usage", []):
             redis_evidence.append(fpath)
@@ -509,6 +502,8 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
             "type": "database",
             "path": None,
             "inferred": True,
+            "grouped": False,
+            "memberFiles": [],
             "evidence": postgres_evidence[:12],
             "files": len(postgres_evidence),
             "functions": len(all_db_models),
@@ -516,10 +511,7 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
             "icon": "database",
             "color": "#7dd3fc",
             "topFiles": [Path(p).name for p in postgres_evidence[:3]],
-            "keyFiles": [
-                {"name": Path(p).name, "path": p, "functions": 0}
-                for p in postgres_evidence[:6]
-            ],
+            "keyFiles": [{"name": Path(p).name, "path": p, "functions": 0} for p in postgres_evidence[:6]],
             "routes": [],
             "dbModels": all_db_models,
             "description": f"Inferred PostgreSQL database referenced across {len(postgres_evidence)} files ({', '.join(Path(p).name for p in postgres_evidence[:3])}).",
@@ -537,6 +529,8 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
             "type": "cache",
             "path": None,
             "inferred": True,
+            "grouped": False,
+            "memberFiles": [],
             "evidence": redis_evidence[:12],
             "files": len(redis_evidence),
             "functions": 0,
@@ -544,10 +538,7 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
             "icon": "layers",
             "color": "#fda4af",
             "topFiles": [Path(p).name for p in redis_evidence[:3]],
-            "keyFiles": [
-                {"name": Path(p).name, "path": p, "functions": 0}
-                for p in redis_evidence[:6]
-            ],
+            "keyFiles": [{"name": Path(p).name, "path": p, "functions": 0} for p in redis_evidence[:6]],
             "routes": [],
             "dbModels": [],
             "description": f"Inferred Redis cache/store referenced in {len(redis_evidence)} files.",
@@ -565,6 +556,8 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
             "type": "queue",
             "path": None,
             "inferred": True,
+            "grouped": False,
+            "memberFiles": [],
             "evidence": queue_evidence[:12],
             "files": len(queue_evidence),
             "functions": 0,
@@ -572,10 +565,7 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
             "icon": "activity",
             "color": "#fcd34d",
             "topFiles": [Path(p).name for p in queue_evidence[:3]],
-            "keyFiles": [
-                {"name": Path(p).name, "path": p, "functions": 0}
-                for p in queue_evidence[:6]
-            ],
+            "keyFiles": [{"name": Path(p).name, "path": p, "functions": 0} for p in queue_evidence[:6]],
             "routes": [],
             "dbModels": [],
             "description": f"Inferred background task queue referenced in {len(queue_evidence)} files.",
@@ -583,7 +573,6 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
         nodes.append(queue_node)
         node_by_id[queue_node_id] = queue_node
 
-    # Map workspace package names (from package.json) to component node_ids for monorepo resolution (e.g. @acme/api -> packages/api)
     workspace_pkg_to_node: Dict[str, str] = {}
     for f in parsed_files:
         if Path(f["path"]).name == "package.json":
@@ -595,7 +584,6 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
                     if n.get("path") and n["path"].lstrip("/") == parent_dir:
                         workspace_pkg_to_node[pkg_name] = n["id"]
 
-    # Map module stem / path fragments -> component node_id, scoped by language family
     module_index: Dict[Tuple[str, str], str] = {}
     for f in parsed_files:
         fpath = f["path"]
@@ -618,7 +606,6 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
         if stem not in ("__init__", "index", "main", "utils", "config"):
             module_index.setdefault((lang_family, stem), nid)
 
-    # Resolve imports between components
     edge_symbols: Dict[Tuple[str, str], Counter] = defaultdict(Counter)
     edge_files: Dict[Tuple[str, str], Tuple[str, str]] = {}
 
@@ -636,13 +623,11 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
 
             target_nid = None
 
-            # 1. Check monorepo workspace package match (e.g. @acme/api, @acme/db/schema)
             for pkg_name, pkg_nid in workspace_pkg_to_node.items():
                 if mod == pkg_name or mod.startswith(pkg_name + "/"):
                     target_nid = pkg_nid
                     break
 
-            # Skip external third-party npm packages in TS/JS (bare specifiers that do not start with '.', '/', '@/', '~/')
             if not target_nid and lang_family == "ts":
                 if not mod.startswith((".", "/", "@/", "~/")) and not any(
                     mod == n["path"].lstrip("/") or mod.startswith(n["path"].lstrip("/") + "/")
@@ -651,7 +636,6 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
                 ):
                     continue
 
-            # 2. Check alias (@/ or ~/) or relative import
             if not target_nid:
                 clean_mod = mod
                 if clean_mod.startswith("@/") or clean_mod.startswith("~/"):
@@ -664,7 +648,6 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
                         clean_mod = clean_mod[2:]
                 elif clean_mod.startswith("."):
                     if lang_family == "py":
-                        # Count leading dots for Python relative import
                         dots = len(clean_mod) - len(clean_mod.lstrip("."))
                         remainder = clean_mod.lstrip(".").replace(".", "/")
                         base_parts = list(Path(f_dir).parts)
@@ -702,31 +685,31 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
                     tgt_node = node_by_id[target_nid]
                     target_top = tgt_node["topFiles"][0] if tgt_node.get("topFiles") else "index"
                     tgt_base = (tgt_node.get("path") or "").lstrip("/")
-                    edge_files[pair] = (f["path"], f"{tgt_base}/{target_top}".strip("/"))
+                    tgt_file = tgt_node["memberFiles"][0] if tgt_node.get("grouped") and tgt_node.get("memberFiles") else f"{tgt_base}/{target_top}".strip("/")
+                    edge_files[pair] = (f["path"], tgt_file)
 
-        # Connect DB usage to inferred postgres_db node
+        # Strict DB edge rule: ONLY create an edge to inferred database node if this file has a non-type-only DB client/ORM import (or is the DB schema itself)
         if db_node_id and src_nid != db_node_id:
-            if any(u in ("PostgreSQL", "Prisma") for u in f.get("db_usage", [])) or f.get("db_models"):
+            if f.get("has_db_client_import"):
                 pair = (src_nid, db_node_id)
                 for m in f.get("db_models", []):
                     edge_symbols[pair][m["class_name"]] += 2
                 if not edge_symbols[pair]:
-                    edge_symbols[pair]["db query"] += 1
+                    edge_symbols[pair]["db"] += 1
                 edge_files.setdefault(pair, (f["path"], postgres_evidence[0] if postgres_evidence else f["path"]))
 
         if redis_node_id and src_nid != redis_node_id:
             if "Redis" in f.get("db_usage", []):
                 pair = (src_nid, redis_node_id)
-                edge_symbols[pair]["Redis client"] += 1
+                edge_symbols[pair]["redis"] += 1
                 edge_files.setdefault(pair, (f["path"], redis_evidence[0] if redis_evidence else f["path"]))
 
         if queue_node_id and src_nid != queue_node_id:
             if f.get("queue_usage"):
                 pair = (src_nid, queue_node_id)
-                edge_symbols[pair][" enqueue"] += 1
+                edge_symbols[pair]["enqueue"] += 1
                 edge_files.setdefault(pair, (f["path"], queue_evidence[0] if queue_evidence else f["path"]))
 
-    # Bridge Frontend -> API across HTTP/OpenAPI client when present and not already linked
     fe_nodes = [n for n in nodes if n["type"] == "frontend"]
     sdk_nodes = [n for n in nodes if n["type"] == "library" and "client" in (n.get("path") or "").lower()]
     api_nodes = [n for n in nodes if n["type"] == "api"]
@@ -748,8 +731,8 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
         label = ", ".join(top_syms) if top_syms else "imports"
         if len(label) > 20:
             label = top_syms[0][:19]
-        src_base = (node_by_id[src].get("path") or "inferred").lstrip("/")
-        tgt_base = (node_by_id[tgt].get("path") or "inferred").lstrip("/")
+        src_base = (node_by_id[src].get("path") or "grouped").lstrip("/")
+        tgt_base = (node_by_id[tgt].get("path") or "grouped").lstrip("/")
         src_file, tgt_file = edge_files.get((src, tgt), (f"{src_base}/index", f"{tgt_base}/index"))
         edges.append({
             "source": src,
@@ -772,7 +755,6 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
                     "fields": m["fields"][:5],
                 })
 
-    # Collect code chunks with component_id attached
     chunks_out: List[Dict[str, Any]] = []
     for f in parsed_files:
         comp_id = file_to_node.get(f["path"])

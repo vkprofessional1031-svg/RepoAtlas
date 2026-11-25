@@ -21,7 +21,7 @@ def init_db():
         inspector = inspect(conn)
         if "repo_components" in inspector.get_table_names():
             cols = {c["name"] for c in inspector.get_columns("repo_components")}
-            if "inferred" not in cols or "evidence" not in cols:
+            if "inferred" not in cols or "evidence" not in cols or "grouped" not in cols:
                 # Schema migration: drop and recreate tables cleanly
                 conn.execute(text("DROP TABLE IF EXISTS repo_chunks CASCADE"))
                 conn.execute(text("DROP TABLE IF EXISTS repo_edges CASCADE"))
