@@ -1,8 +1,11 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Column, String, Integer, Text, DateTime, ForeignKey, JSON
+from sqlalchemy import Column, String, Integer, Boolean, Text, DateTime, ForeignKey, JSON
 from pgvector.sqlalchemy import Vector
 from api.db import Base
+from api.embeddings import get_embedding_dimension
+
+EMBEDDING_DIM = get_embedding_dimension()
 
 
 class Repository(Base):
@@ -12,7 +15,8 @@ class Repository(Base):
     url = Column(String(512), nullable=False)
     name = Column(String(255), nullable=False)
     branch = Column(String(128), default="main")
-    stage = Column(String(32), default="cloning")  # cloning|parsing|graphing|embedding|done|error
+    stage = Column(String(32), default="cloning")  # cloning|parsing|graphing|embedding|skipped|done|error
+    embedding_status = Column(String(32), default="pending")  # pending|running|done|skipped
     progress = Column(Integer, default=0)
     files_count = Column(Integer, default=0)
     functions_count = Column(Integer, default=0)
@@ -37,7 +41,9 @@ class RepoComponent(Base):
     name = Column(String(255), nullable=False)
     label = Column(String(128), nullable=False)
     node_type = Column(String(64), nullable=False)  # frontend|api|service|database|cache|queue|library
-    path = Column(String(512), nullable=False)
+    path = Column(String(512), nullable=True)
+    inferred = Column(Boolean, default=False)
+    evidence = Column(JSON, default=list)
     files_count = Column(Integer, default=0)
     functions_count = Column(Integer, default=0)
     language = Column(String(64), default="TypeScript")
@@ -48,7 +54,21 @@ class RepoComponent(Base):
     routes = Column(JSON, default=list)
     db_models = Column(JSON, default=list)
     description = Column(Text, default="")
-    embedding = Column(Vector(64), nullable=True)
+
+
+class RepoChunk(Base):
+    __tablename__ = "repo_chunks"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    repo_id = Column(String(36), ForeignKey("repositories.id", ondelete="CASCADE"), index=True, nullable=False)
+    component_id = Column(String(128), index=True, nullable=False)
+    file_path = Column(String(1024), nullable=False)
+    symbol_name = Column(String(255), nullable=False)
+    chunk_type = Column(String(64), default="function")  # function|class
+    start_line = Column(Integer, nullable=False)
+    end_line = Column(Integer, nullable=False)
+    content = Column(Text, nullable=False)
+    embedding = Column(Vector(EMBEDDING_DIM), nullable=True)
 
 
 class RepoEdge(Base):

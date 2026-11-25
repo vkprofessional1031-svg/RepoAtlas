@@ -1,16 +1,16 @@
 import os
-import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from dotenv import load_dotenv
 from api.db import SessionLocal, init_db
-from api.models import Repository, RepoComponent, RepoEdge, RepoFile
+from api.models import Repository, RepoComponent, RepoChunk, RepoEdge, RepoFile
 from api.parser import parse_file, should_skip_path
-from api.graph_builder import build_architecture_graph, compute_embedding, detect_tech_stack
+from api.graph_builder import build_architecture_graph, detect_tech_stack
+from api.embeddings import embed_texts, get_embedding_config
 
 load_dotenv()
 
@@ -26,6 +26,7 @@ def _update_repo_status(
     files_count: Optional[int] = None,
     functions_count: Optional[int] = None,
     error_code: Optional[str] = None,
+    embedding_status: Optional[str] = None,
 ):
     repo.stage = stage
     repo.progress = progress
@@ -36,6 +37,8 @@ def _update_repo_status(
         repo.functions_count = functions_count
     if error_code is not None:
         repo.error_code = error_code
+    if embedding_status is not None:
+        repo.embedding_status = embedding_status
     db.commit()
 
 
@@ -55,9 +58,6 @@ def _get_dir_size(path: Path) -> int:
 
 
 def _check_github_metadata(owner_repo: str) -> Dict[str, Any]:
-    """
-    Optional pre-check against GitHub API for repo existence, private status, size, and default branch.
-    """
     token = os.getenv("GITHUB_TOKEN", "").strip()
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "RepoAtlas/1.0"}
     if token:
@@ -110,7 +110,6 @@ def process_repository_job(repo_id: str):
             )
             return
 
-        # GitHub API size is in KB
         size_kb = gh_data.get("size", 0)
         if size_kb and size_kb * 1024 > MAX_REPO_SIZE_BYTES:
             _update_repo_status(
@@ -167,7 +166,6 @@ def process_repository_job(repo_id: str):
 
         repo_path = temp_dir / "repo"
 
-        # Detect branch name from git if not already set from API
         branch_proc = subprocess.run(
             ["git", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
             capture_output=True,
@@ -191,14 +189,12 @@ def process_repository_job(repo_id: str):
 
         _update_repo_status(db, repo, "parsing", 30, "Parsing AST with tree-sitter…")
 
-        # Collect candidate files and directories
         candidate_files: List[Tuple[Path, str]] = []
         dir_paths: List[str] = []
 
         for root, dirs, files in os.walk(repo_path):
             rel_root = Path(root).relative_to(repo_path)
             rel_parts = rel_root.parts
-            # Prune skipped directories in-place
             dirs[:] = [
                 d for d in sorted(dirs)
                 if not should_skip_path((*rel_parts, d), d)
@@ -261,32 +257,24 @@ def process_repository_job(repo_id: str):
 
         graph = build_architecture_graph(repo_path, parsed_files)
         tech_stack = detect_tech_stack(repo_path, parsed_files)
+        code_chunks = graph.get("chunks", [])
 
-        _update_repo_status(
-            db,
-            repo,
-            "embedding",
-            88,
-            "Computing component embeddings and saving to PostgreSQL…",
-            files_count=len(parsed_files),
-            functions_count=running_functions,
-        )
-
-        # Clear previous components/edges/files for this repo if re-run
+        # Clear previous components/chunks/edges/files for this repo if re-run
+        db.query(RepoChunk).filter(RepoChunk.repo_id == repo.id).delete()
         db.query(RepoComponent).filter(RepoComponent.repo_id == repo.id).delete()
         db.query(RepoEdge).filter(RepoEdge.repo_id == repo.id).delete()
         db.query(RepoFile).filter(RepoFile.repo_id == repo.id).delete()
 
         for node in graph["nodes"]:
-            emb_text = f"{node['name']} {node['label']} {node['path']} {node['description']} {' '.join(node.get('topFiles', []))}"
-            emb_vec = compute_embedding(emb_text, dim=64)
             comp = RepoComponent(
                 repo_id=repo.id,
                 node_id=node["id"],
                 name=node["name"],
                 label=node["label"],
                 node_type=node["type"],
-                path=node["path"],
+                path=node.get("path"),
+                inferred=bool(node.get("inferred", False)),
+                evidence=node.get("evidence", []),
                 files_count=node["files"],
                 functions_count=node.get("functions", 0),
                 language=node["language"],
@@ -297,7 +285,6 @@ def process_repository_job(repo_id: str):
                 routes=node.get("routes", []),
                 db_models=node.get("dbModels", []),
                 description=node.get("description", ""),
-                embedding=emb_vec,
             )
             db.add(comp)
 
@@ -312,6 +299,55 @@ def process_repository_job(repo_id: str):
                 target_file=edge.get("targetFile", ""),
             )
             db.add(db_edge)
+
+        # Embedding stage: embed function/class chunks via real provider or mark stage "skipped"
+        emb_cfg = get_embedding_config()
+        chunk_vectors: Optional[List[List[float]]] = None
+
+        if emb_cfg["enabled"] and code_chunks:
+            _update_repo_status(
+                db,
+                repo,
+                "embedding",
+                88,
+                f"Embedding {len(code_chunks)} code chunks with {emb_cfg['provider']} ({emb_cfg['model']})…",
+                files_count=len(parsed_files),
+                functions_count=running_functions,
+                embedding_status="running",
+            )
+            chunk_texts = [
+                f"# {c['file_path']}:{c['start_line']}-{c['end_line']} ({c['component_id']})\n{c['content']}"
+                for c in code_chunks
+            ]
+            chunk_vectors = embed_texts(chunk_texts)
+            repo.embedding_status = "done"
+        else:
+            _update_repo_status(
+                db,
+                repo,
+                "skipped",
+                90,
+                "Embedding skipped (no EMBEDDING_API_KEY configured)",
+                files_count=len(parsed_files),
+                functions_count=running_functions,
+                embedding_status="skipped",
+            )
+
+        for idx, ch in enumerate(code_chunks):
+            vec = chunk_vectors[idx] if (chunk_vectors and idx < len(chunk_vectors)) else None
+            db.add(
+                RepoChunk(
+                    repo_id=repo.id,
+                    component_id=ch["component_id"],
+                    file_path=ch["file_path"],
+                    symbol_name=ch["symbol_name"],
+                    chunk_type=ch.get("chunk_type", "function"),
+                    start_line=ch["start_line"],
+                    end_line=ch["end_line"],
+                    content=ch["content"],
+                    embedding=vec,
+                )
+            )
 
         for dpath in dir_paths:
             db.add(
@@ -346,10 +382,14 @@ def process_repository_job(repo_id: str):
             )
 
         repo.tech_stack = tech_stack
-        repo.graph_data = graph
+        repo.graph_data = {
+            "nodes": graph["nodes"],
+            "edges": graph["edges"],
+            "database": graph["database"],
+        }
         repo.stage = "done"
         repo.progress = 100
-        repo.message = "Architecture map ready"
+        repo.message = "Architecture map ready" + (" (embeddings skipped)" if repo.embedding_status == "skipped" else "")
         repo.error_code = None
         db.commit()
 

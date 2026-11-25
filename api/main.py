@@ -1,8 +1,6 @@
 import os
 import re
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,6 +16,15 @@ from api.worker import process_repository_job
 load_dotenv()
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:5173,http://localhost:5174,http://localhost:5175,http://127.0.0.1:5173,http://127.0.0.1:5174",
+    ).split(",")
+    if origin.strip()
+]
+
 GITHUB_REPO_REGEX = re.compile(
     r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$"
 )
@@ -44,7 +51,8 @@ app = FastAPI(title="RepoAtlas API", version="1.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -70,6 +78,7 @@ def create_repo(payload: CreateRepoRequest, db: Session = Depends(get_db)):
         name=repo_name,
         branch="main",
         stage="cloning",
+        embedding_status="pending",
         progress=5,
         files_count=0,
         functions_count=0,
@@ -84,7 +93,6 @@ def create_repo(payload: CreateRepoRequest, db: Session = Depends(get_db)):
         q = Queue("default", connection=redis_conn)
         q.enqueue(process_repository_job, repo.id, job_timeout=300)
     except Exception as exc:
-        # Fallback if Redis queue fails for any reason
         raise HTTPException(
             status_code=500,
             detail={"code": "queue_error", "message": f"Failed to enqueue job: {exc}"},
@@ -104,6 +112,7 @@ def get_repo_status(repo_id: str, db: Session = Depends(get_db)):
         "name": repo.name,
         "branch": repo.branch,
         "stage": repo.stage,
+        "embedding_status": repo.embedding_status,
         "progress": repo.progress,
         "files": repo.files_count,
         "functions": repo.functions_count,
@@ -133,6 +142,8 @@ def get_repo_graph(repo_id: str, db: Session = Depends(get_db)):
             "label": c.label,
             "type": c.node_type,
             "path": c.path,
+            "inferred": bool(c.inferred),
+            "evidence": c.evidence or [],
             "files": c.files_count,
             "functions": c.functions_count,
             "language": c.language,
@@ -167,6 +178,7 @@ def get_repo_graph(repo_id: str, db: Session = Depends(get_db)):
         "branch": repo.branch,
         "files": repo.files_count,
         "functions": repo.functions_count,
+        "embeddingStatus": repo.embedding_status,
         "techStack": repo.tech_stack or ["TypeScript", "Python"],
         "nodes": nodes_out,
         "edges": edges_out,
@@ -211,7 +223,6 @@ def get_repo_file_content(repo_id: str, path: str = Query(..., description="File
         .first()
     )
     if not file_row:
-        # Try suffix match if a component relative path was passed
         file_row = (
             db.query(RepoFile)
             .filter(RepoFile.repo_id == repo_id, RepoFile.path.like(f"%{clean_path}"), RepoFile.is_dir == 0)

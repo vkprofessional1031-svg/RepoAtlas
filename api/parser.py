@@ -1,7 +1,6 @@
-import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 import tree_sitter_python as tspython
 import tree_sitter_javascript as tsjavascript
 import tree_sitter_typescript as tstypescript
@@ -32,6 +31,9 @@ SKIP_DIRS = {
     "htmlcov",
     "playwright-report",
     "test-results",
+    ".expo",
+    "out",
+    "target",
 }
 
 SKIP_FILES = {
@@ -59,11 +61,13 @@ CODE_EXTENSIONS = {
 
 OTHER_KNOWN_EXTENSIONS = {
     ".sql": "SQL",
+    ".prisma": "Prisma",
     ".json": "JSON",
     ".yml": "YAML",
     ".yaml": "YAML",
     ".toml": "TOML",
     ".md": "Markdown",
+    ".mdx": "MDX",
     ".html": "HTML",
     ".css": "CSS",
     ".sh": "Shell",
@@ -73,9 +77,8 @@ OTHER_KNOWN_EXTENSIONS = {
 
 def should_skip_path(rel_parts: tuple[str, ...], filename: str) -> bool:
     for part in rel_parts:
-        if part in SKIP_DIRS or (part.startswith(".") and part not in {".env.example", ".github"}):
-            if part in SKIP_DIRS or part == ".git":
-                return True
+        if part in SKIP_DIRS or part == ".git":
+            return True
     if filename.lower() in SKIP_FILES or filename.endswith(".min.js") or filename.endswith(".map"):
         return True
     return False
@@ -85,14 +88,16 @@ def _node_text(node, source_bytes: bytes) -> str:
     return source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
 
 
-def parse_python_ast(root_node, source_bytes: bytes, source_text: str) -> Dict[str, Any]:
+def parse_python_ast(root_node, source_bytes: bytes, source_text: str, rel_path: str) -> Dict[str, Any]:
     imports: List[Dict[str, Any]] = []
     exports: List[str] = []
     functions: List[str] = []
     classes: List[str] = []
+    chunks: List[Dict[str, Any]] = []
     routes: List[Dict[str, str]] = []
     db_models: List[Dict[str, Any]] = []
     db_usage: List[str] = []
+    queue_usage: List[str] = []
 
     def walk(node):
         ntype = node.type
@@ -137,6 +142,17 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str) -> Dict[s
                 functions.append(fn_name)
                 if not fn_name.startswith("_"):
                     exports.append(fn_name)
+                start_line = node.start_point[0] + 1
+                end_line = node.end_point[0] + 1
+                chunk_src = _node_text(node, source_bytes)[:4000]
+                chunks.append({
+                    "file_path": rel_path,
+                    "symbol_name": fn_name,
+                    "chunk_type": "function",
+                    "start_line": start_line,
+                    "end_line": end_line,
+                    "content": chunk_src,
+                })
 
         elif ntype == "class_definition":
             name_node = node.child_by_field_name("name")
@@ -145,8 +161,17 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str) -> Dict[s
                 classes.append(cls_name)
                 if not cls_name.startswith("_"):
                     exports.append(cls_name)
-                # Check if SQLModel or SQLAlchemy model
+                start_line = node.start_point[0] + 1
+                end_line = node.end_point[0] + 1
                 cls_text = _node_text(node, source_bytes)
+                chunks.append({
+                    "file_path": rel_path,
+                    "symbol_name": cls_name,
+                    "chunk_type": "class",
+                    "start_line": start_line,
+                    "end_line": end_line,
+                    "content": cls_text[:4000],
+                })
                 if any(k in cls_text for k in ("SQLModel", "Base", "DeclarativeBase", "__tablename__", "Field(", "Column(", "Mapped[")):
                     fields: List[str] = []
                     for line in cls_text.splitlines()[1:25]:
@@ -172,7 +197,7 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str) -> Dict[s
             for child in node.children:
                 if child.type == "decorator":
                     dec_text = _node_text(child, source_bytes)
-                    m = re.search(r"@(?:app|router|api_router|bp|blueprint)\.(get|post|put|delete|patch|route|api_route)\(\s*['\"]([^'\"]*)['\"]", dec_text, re.IGNORECASE)
+                    m = re.search(r"@(?:app|router|api_router|bp|blueprint)\.(get|post|put|delete|patch|route|api_route|websocket_route)\(\s*['\"]([^'\"]*)['\"]", dec_text, re.IGNORECASE)
                     if m:
                         method = m.group(1).upper()
                         path_str = m.group(2)
@@ -183,25 +208,30 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str) -> Dict[s
 
     walk(root_node)
 
-    # Detect DB usage keywords
+    # Also detect Starlette Route('/path', endpoint) patterns
+    for m in re.finditer(r"\b(?:Route|WebSocketRoute|Mount)\(\s*['\"]([^'\"]+)['\"]", source_text):
+        routes.append({"method": "ROUTE", "path": m.group(1)})
+
     lower_src = source_text.lower()
-    if any(k in lower_src for k in ("sqlalchemy", "sqlmodel", "session.exec", "session.query", "select(", "create_engine", "asyncsession")):
-        db_usage.append("SQLAlchemy/SQLModel")
+    if any(k in lower_src for k in ("sqlalchemy", "sqlmodel", "session.exec", "session.query", "create_engine", "asyncsession", "psycopg", "asyncpg")):
+        db_usage.append("PostgreSQL")
     if "prisma" in lower_src:
         db_usage.append("Prisma")
-    if re.search(r"\b(select|insert\s+into|update|delete\s+from|create\s+table)\b", lower_src):
-        db_usage.append("SQL")
-    if "redis" in lower_src:
+    if "redis" in lower_src or "aioredis" in lower_src:
         db_usage.append("Redis")
+    if any(k in lower_src for k in ("celery", "rq.queue", "from rq import", "dramatiq", "huey", "arq")):
+        queue_usage.append("Task Queue")
 
     return {
         "imports": imports,
         "exports": list(dict.fromkeys(exports)),
         "functions": list(dict.fromkeys(functions)),
         "classes": list(dict.fromkeys(classes)),
+        "chunks": chunks,
         "routes": routes,
         "db_models": db_models,
         "db_usage": list(dict.fromkeys(db_usage)),
+        "queue_usage": list(dict.fromkeys(queue_usage)),
     }
 
 
@@ -210,9 +240,11 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
     exports: List[str] = []
     functions: List[str] = []
     classes: List[str] = []
+    chunks: List[Dict[str, Any]] = []
     routes: List[Dict[str, str]] = []
     db_models: List[Dict[str, Any]] = []
     db_usage: List[str] = []
+    queue_usage: List[str] = []
 
     def walk(node):
         ntype = node.type
@@ -237,12 +269,39 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
             if mod:
                 imports.append({"module": mod, "symbols": syms or [mod.split("/")[-1]], "raw": text})
 
+        elif ntype == "export_statement":
+            text = _node_text(node, source_bytes)
+            source_node = node.child_by_field_name("source")
+            mod = _node_text(source_node, source_bytes).strip("'\"") if source_node else ""
+            if not mod:
+                m_from = re.search(r"from\s+['\"]([^'\"]+)['\"]", text)
+                if m_from:
+                    mod = m_from.group(1)
+            if mod:
+                syms = []
+                for m_sym in re.findall(r"\{([^}]+)\}", text):
+                    for part in m_sym.split(","):
+                        clean = part.strip().split(" as ")[0].replace("type ", "").strip()
+                        if clean:
+                            syms.append(clean)
+                imports.append({"module": mod, "symbols": syms or [mod.split("/")[-1]], "raw": text})
+            for m in re.finditer(r"export\s+(?:default\s+)?(?:async\s+)?(?:function|const|let|var|class|interface|type)\s+([a-zA-Z0-9_$]+)", text):
+                exports.append(m.group(1))
+
         elif ntype in ("function_declaration", "method_definition", "generator_function_declaration"):
             name_node = node.child_by_field_name("name")
             if name_node:
                 fn_name = _node_text(name_node, source_bytes)
                 if fn_name and fn_name not in ("constructor",):
                     functions.append(fn_name)
+                    chunks.append({
+                        "file_path": rel_path,
+                        "symbol_name": fn_name,
+                        "chunk_type": "function",
+                        "start_line": node.start_point[0] + 1,
+                        "end_line": node.end_point[0] + 1,
+                        "content": _node_text(node, source_bytes)[:4000],
+                    })
 
         elif ntype == "variable_declarator":
             name_node = node.child_by_field_name("name")
@@ -251,51 +310,93 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
                 fn_name = _node_text(name_node, source_bytes)
                 if re.match(r"^[a-zA-Z_$][a-zA-Z0-9_$]*$", fn_name):
                     functions.append(fn_name)
+                    if val_node.type in ("arrow_function", "function_expression"):
+                        chunks.append({
+                            "file_path": rel_path,
+                            "symbol_name": fn_name,
+                            "chunk_type": "function",
+                            "start_line": node.start_point[0] + 1,
+                            "end_line": node.end_point[0] + 1,
+                            "content": _node_text(node, source_bytes)[:4000],
+                        })
 
         elif ntype == "class_declaration":
             name_node = node.child_by_field_name("name")
             if name_node:
                 cls_name = _node_text(name_node, source_bytes)
                 classes.append(cls_name)
-
-        elif ntype == "export_statement":
-            text = _node_text(node, source_bytes)
-            for m in re.finditer(r"export\s+(?:default\s+)?(?:async\s+)?(?:function|const|let|var|class|interface|type)\s+([a-zA-Z0-9_$]+)", text):
-                exports.append(m.group(1))
+                chunks.append({
+                    "file_path": rel_path,
+                    "symbol_name": cls_name,
+                    "chunk_type": "class",
+                    "start_line": node.start_point[0] + 1,
+                    "end_line": node.end_point[0] + 1,
+                    "content": _node_text(node, source_bytes)[:4000],
+                })
 
         for child in node.children:
             walk(child)
 
     walk(root_node)
 
-    # Detect Express / Next / API client routes
+    # Detect Express / Next / tRPC / API routes
     for m in re.finditer(r"\b(?:app|router)\.(get|post|put|delete|patch)\(\s*['\"`]([^'\"`]+)['\"`]", source_text):
         routes.append({"method": m.group(1).upper(), "path": m.group(2)})
-    for m in re.finditer(r"url\s*:\s*['\"`](/api/[^'\"`]+)['\"`]", source_text):
-        routes.append({"method": "API", "path": m.group(1)})
+    for m in re.finditer(r"export\s+async\s+function\s+(GET|POST|PUT|DELETE|PATCH)\b", source_text):
+        routes.append({"method": m.group(1), "path": f"/{rel_path}"})
     if "/routes/" in rel_path or "/pages/" in rel_path or "/app/" in rel_path:
-        if rel_path.endswith((".tsx", ".jsx")):
-            route_name = Path(rel_path).stem
-            if route_name not in ("main", "App", "vite-env", "utils"):
-                routes.append({"method": "PAGE", "path": f"/{route_name}"})
+        if rel_path.endswith((".tsx", ".jsx", ".ts")) and Path(rel_path).stem in ("page", "route", "layout"):
+            routes.append({"method": "ROUTE", "path": f"/{Path(rel_path).parent}"})
+
+    # Detect Drizzle / Prisma schema tables in TS/JS
+    for m in re.finditer(r"(?:pgTable|mysqlTable|sqliteTable)\(\s*['\"]([^'\"]+)['\"]", source_text):
+        tname = m.group(1)
+        db_models.append({"name": tname, "class_name": tname.title(), "fields": ["id · uuid · PK", "created_at · timestamp"]})
 
     lower_src = source_text.lower()
-    if "prisma" in lower_src:
-        db_usage.append("Prisma")
-    if "drizzle" in lower_src or "typeorm" in lower_src or "sequelize" in lower_src:
-        db_usage.append("ORM")
-    if "redis" in lower_src or "ioredis" in lower_src:
+    if any(k in lower_src for k in ("@prisma/client", "prismaclient", "db.user.", "db.post.", "drizzle-orm", "pgtable", "kysely", "typeorm")):
+        db_usage.append("PostgreSQL")
+    if any(k in lower_src for k in ("ioredis", "@upstash/redis", "createclient({ url: process.env.redis")):
         db_usage.append("Redis")
+    if any(k in lower_src for k in ("bullmq", "inngest", "qstash", "amqplib")):
+        queue_usage.append("Task Queue")
 
     return {
         "imports": imports,
         "exports": list(dict.fromkeys(exports)),
         "functions": list(dict.fromkeys(functions)),
         "classes": list(dict.fromkeys(classes)),
+        "chunks": chunks,
         "routes": routes,
         "db_models": db_models,
         "db_usage": list(dict.fromkeys(db_usage)),
+        "queue_usage": list(dict.fromkeys(queue_usage)),
     }
+
+
+def parse_prisma_schema(source_text: str) -> List[Dict[str, Any]]:
+    models: List[Dict[str, Any]] = []
+    for m in re.finditer(r"model\s+([A-Za-z0-9_]+)\s*\{([^}]+)\}", source_text):
+        cls_name = m.group(1)
+        body = m.group(2)
+        fields: List[str] = []
+        for line in body.splitlines():
+            line_s = line.strip()
+            if not line_s or line_s.startswith("//") or line_s.startswith("@@"):
+                continue
+            parts = line_s.split()
+            if len(parts) >= 2:
+                fname, ftype = parts[0], parts[1]
+                pk = " · PK" if "@id" in line_s else ""
+                fk = " · FK" if fname.endswith("Id") or "@relation" in line_s else ""
+                fields.append(f"{fname} · {ftype}{pk}{fk}")
+        if fields:
+            models.append({
+                "name": cls_name.lower() + ("s" if not cls_name.lower().endswith("s") else ""),
+                "class_name": cls_name,
+                "fields": fields[:6],
+            })
+    return models
 
 
 def parse_file(file_path: Path, rel_path: str) -> Dict[str, Any]:
@@ -305,7 +406,6 @@ def parse_file(file_path: Path, rel_path: str) -> Dict[str, Any]:
     except Exception:
         return {}
 
-    # Skip binary files
     if b"\x00" in raw_bytes[:4096]:
         return {}
 
@@ -317,14 +417,14 @@ def parse_file(file_path: Path, rel_path: str) -> Dict[str, Any]:
         parser = Parser(ts_lang)
         tree = parser.parse(raw_bytes)
         if ext == ".py":
-            ast_info = parse_python_ast(tree.root_node, raw_bytes, text)
+            ast_info = parse_python_ast(tree.root_node, raw_bytes, text, rel_path)
         else:
             ast_info = parse_ts_js_ast(tree.root_node, raw_bytes, text, rel_path)
         return {
             "path": rel_path,
             "size": size,
             "language": lang_name,
-            "content": text[:100_000],  # cap stored content per file at 100KB
+            "content": text[:100_000],
             "functions_count": len(ast_info["functions"]) + len(ast_info["classes"]),
             **ast_info,
         }
@@ -332,17 +432,21 @@ def parse_file(file_path: Path, rel_path: str) -> Dict[str, Any]:
         lang_name = OTHER_KNOWN_EXTENSIONS.get(ext, "Text")
         if file_path.name.lower().startswith("dockerfile"):
             lang_name = "Docker"
+        prisma_models = parse_prisma_schema(text) if ext == ".prisma" else []
+        db_usage = ["PostgreSQL"] if (ext == ".prisma" and "postgresql" in text.lower()) or (ext == ".sql") else []
         return {
             "path": rel_path,
             "size": size,
             "language": lang_name,
             "content": text[:100_000] if size < 250_000 else text[:50_000],
-            "functions_count": 0,
+            "functions_count": len(prisma_models),
             "imports": [],
             "exports": [],
             "functions": [],
-            "classes": [],
+            "classes": [m["class_name"] for m in prisma_models],
+            "chunks": [],
             "routes": [],
-            "db_models": [],
-            "db_usage": [],
+            "db_models": prisma_models,
+            "db_usage": db_usage,
+            "queue_usage": [],
         }

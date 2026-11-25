@@ -1,12 +1,13 @@
 const API_BASE_URL = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/+$/, '') || 'http://localhost:8000';
 
-export type IndexingStage = 'cloning' | 'parsing' | 'graphing' | 'embedding' | 'done' | 'error';
+export type IndexingStage = 'cloning' | 'parsing' | 'graphing' | 'embedding' | 'skipped' | 'done' | 'error';
 
 export interface RepoStatusResponse {
   repo_id: string;
   name: string;
   branch: string;
   stage: IndexingStage;
+  embedding_status?: 'pending' | 'running' | 'done' | 'skipped';
   progress: number;
   files: number;
   functions: number;
@@ -36,7 +37,9 @@ export interface ApiGraphNode {
   name: string;
   label: string;
   type: 'frontend' | 'api' | 'service' | 'database' | 'cache' | 'queue' | 'library';
-  path: string;
+  path: string | null;
+  inferred?: boolean;
+  evidence?: string[];
   files: number;
   functions: number;
   language: string;
@@ -65,6 +68,7 @@ export interface RepoGraphResponse {
   branch: string;
   files: number;
   functions: number;
+  embeddingStatus?: string;
   techStack: string[];
   nodes: ApiGraphNode[];
   edges: ApiGraphEdge[];
