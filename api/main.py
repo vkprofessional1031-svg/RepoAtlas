@@ -1,0 +1,231 @@
+import os
+import re
+from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from redis import Redis
+from rq import Queue
+from sqlalchemy.orm import Session
+
+from api.db import get_db, init_db
+from api.models import Repository, RepoComponent, RepoEdge, RepoFile
+from api.worker import process_repository_job
+
+load_dotenv()
+
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+GITHUB_REPO_REGEX = re.compile(
+    r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
+
+
+def parse_github_url(url: str) -> tuple[str, str]:
+    cleaned = url.strip()
+    m = GITHUB_REPO_REGEX.match(cleaned)
+    if not m:
+        raise ValueError("Please enter a valid public GitHub repository URL (e.g. https://github.com/owner/repo).")
+    owner, repo = m.group(1), m.group(2)
+    if owner.lower() == "acme" and repo.lower() == "shopflow":
+        raise ValueError("acme/shopflow is the built-in sample. Click 'Try sample' or paste a real GitHub URL.")
+    return f"https://github.com/{owner}/{repo}", f"{owner}/{repo}"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="RepoAtlas API", version="1.0.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class CreateRepoRequest(BaseModel):
+    url: str
+
+
+@app.post("/repos")
+def create_repo(payload: CreateRepoRequest, db: Session = Depends(get_db)):
+    try:
+        canonical_url, repo_name = parse_github_url(payload.url)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "invalid_url", "message": str(e)},
+        )
+
+    repo = Repository(
+        url=canonical_url,
+        name=repo_name,
+        branch="main",
+        stage="cloning",
+        progress=5,
+        files_count=0,
+        functions_count=0,
+        message=f"Queued {repo_name} for cloning…",
+    )
+    db.add(repo)
+    db.commit()
+    db.refresh(repo)
+
+    try:
+        redis_conn = Redis.from_url(REDIS_URL)
+        q = Queue("default", connection=redis_conn)
+        q.enqueue(process_repository_job, repo.id, job_timeout=300)
+    except Exception as exc:
+        # Fallback if Redis queue fails for any reason
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "queue_error", "message": f"Failed to enqueue job: {exc}"},
+        )
+
+    return {"repo_id": repo.id, "name": repo.name, "url": repo.url}
+
+
+@app.get("/repos/{repo_id}/status")
+def get_repo_status(repo_id: str, db: Session = Depends(get_db)):
+    repo = db.query(Repository).filter(Repository.id == repo_id).first()
+    if not repo:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Repository job not found."})
+
+    return {
+        "repo_id": repo.id,
+        "name": repo.name,
+        "branch": repo.branch,
+        "stage": repo.stage,
+        "progress": repo.progress,
+        "files": repo.files_count,
+        "functions": repo.functions_count,
+        "message": repo.message,
+        "error_code": repo.error_code,
+    }
+
+
+@app.get("/repos/{repo_id}/graph")
+def get_repo_graph(repo_id: str, db: Session = Depends(get_db)):
+    repo = db.query(Repository).filter(Repository.id == repo_id).first()
+    if not repo:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Repository not found."})
+    if repo.stage == "error":
+        raise HTTPException(
+            status_code=422,
+            detail={"code": repo.error_code or "parse_failed", "message": repo.message},
+        )
+
+    components = db.query(RepoComponent).filter(RepoComponent.repo_id == repo_id).all()
+    edges = db.query(RepoEdge).filter(RepoEdge.repo_id == repo_id).all()
+
+    nodes_out = [
+        {
+            "id": c.node_id,
+            "name": c.name,
+            "label": c.label,
+            "type": c.node_type,
+            "path": c.path,
+            "files": c.files_count,
+            "functions": c.functions_count,
+            "language": c.language,
+            "icon": c.icon,
+            "color": c.color,
+            "topFiles": c.top_files or [],
+            "keyFiles": c.key_files or [],
+            "routes": c.routes or [],
+            "dbModels": c.db_models or [],
+            "description": c.description or "",
+        }
+        for c in components
+    ]
+
+    edges_out = [
+        {
+            "source": e.source,
+            "target": e.target,
+            "label": e.label,
+            "symbols": e.symbols or [],
+            "sourceFile": e.source_file or "",
+            "targetFile": e.target_file or "",
+        }
+        for e in edges
+    ]
+
+    graph_meta = repo.graph_data or {}
+    return {
+        "repo_id": repo.id,
+        "name": repo.name,
+        "url": repo.url,
+        "branch": repo.branch,
+        "files": repo.files_count,
+        "functions": repo.functions_count,
+        "techStack": repo.tech_stack or ["TypeScript", "Python"],
+        "nodes": nodes_out,
+        "edges": edges_out,
+        "database": graph_meta.get("database", []),
+    }
+
+
+@app.get("/repos/{repo_id}/files")
+def get_repo_files(repo_id: str, path: str = Query("", description="Optional path prefix"), db: Session = Depends(get_db)):
+    repo = db.query(Repository).filter(Repository.id == repo_id).first()
+    if not repo:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Repository not found."})
+
+    clean_prefix = path.strip("/")
+    query = db.query(RepoFile).filter(RepoFile.repo_id == repo_id)
+    if clean_prefix:
+        query = query.filter(RepoFile.path.like(f"{clean_prefix}%"))
+
+    entries = query.order_by(RepoFile.path.asc()).limit(1000).all()
+
+    tree_items = [
+        {
+            "path": e.path,
+            "name": e.path.split("/")[-1],
+            "isDir": bool(e.is_dir),
+            "depth": e.path.count("/"),
+            "size": e.size,
+            "functions": e.functions_count,
+            "language": e.language,
+        }
+        for e in entries
+    ]
+    return {"repo_id": repo_id, "path": clean_prefix, "files": tree_items}
+
+
+@app.get("/repos/{repo_id}/file")
+def get_repo_file_content(repo_id: str, path: str = Query(..., description="File path inside repository"), db: Session = Depends(get_db)):
+    clean_path = path.strip("/")
+    file_row = (
+        db.query(RepoFile)
+        .filter(RepoFile.repo_id == repo_id, RepoFile.path == clean_path, RepoFile.is_dir == 0)
+        .first()
+    )
+    if not file_row:
+        # Try suffix match if a component relative path was passed
+        file_row = (
+            db.query(RepoFile)
+            .filter(RepoFile.repo_id == repo_id, RepoFile.path.like(f"%{clean_path}"), RepoFile.is_dir == 0)
+            .first()
+        )
+    if not file_row:
+        raise HTTPException(status_code=404, detail={"code": "file_not_found", "message": f"File '{clean_path}' not found."})
+
+    return {
+        "repo_id": repo_id,
+        "path": file_row.path,
+        "language": file_row.language,
+        "size": file_row.size,
+        "functions": file_row.functions_count,
+        "content": file_row.content or "",
+        "metadata": file_row.metadata_json or {},
+    }

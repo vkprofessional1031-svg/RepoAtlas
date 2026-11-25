@@ -1,0 +1,183 @@
+const API_BASE_URL = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/+$/, '') || 'http://localhost:8000';
+
+export type IndexingStage = 'cloning' | 'parsing' | 'graphing' | 'embedding' | 'done' | 'error';
+
+export interface RepoStatusResponse {
+  repo_id: string;
+  name: string;
+  branch: string;
+  stage: IndexingStage;
+  progress: number;
+  files: number;
+  functions: number;
+  message: string;
+  error_code?: string | null;
+}
+
+export interface KeyFileItem {
+  name: string;
+  path: string;
+  functions: number;
+}
+
+export interface RouteItem {
+  method: string;
+  path: string;
+}
+
+export interface DbTableItem {
+  name: string;
+  class_name?: string;
+  fields: string[];
+}
+
+export interface ApiGraphNode {
+  id: string;
+  name: string;
+  label: string;
+  type: 'frontend' | 'api' | 'service' | 'database' | 'cache' | 'queue' | 'library';
+  path: string;
+  files: number;
+  functions: number;
+  language: string;
+  icon: string;
+  color: string;
+  topFiles: string[];
+  keyFiles: KeyFileItem[];
+  routes: RouteItem[];
+  dbModels: DbTableItem[];
+  description: string;
+}
+
+export interface ApiGraphEdge {
+  source: string;
+  target: string;
+  label: string;
+  symbols: string[];
+  sourceFile: string;
+  targetFile: string;
+}
+
+export interface RepoGraphResponse {
+  repo_id: string;
+  name: string;
+  url: string;
+  branch: string;
+  files: number;
+  functions: number;
+  techStack: string[];
+  nodes: ApiGraphNode[];
+  edges: ApiGraphEdge[];
+  database: DbTableItem[];
+}
+
+export interface FileTreeEntry {
+  path: string;
+  name: string;
+  isDir: boolean;
+  depth: number;
+  size: number;
+  functions: number;
+  language: string;
+}
+
+export interface RepoFilesResponse {
+  repo_id: string;
+  path: string;
+  files: FileTreeEntry[];
+}
+
+export interface RepoFileContentResponse {
+  repo_id: string;
+  path: string;
+  language: string;
+  size: number;
+  functions: number;
+  content: string;
+  metadata: {
+    exports?: string[];
+    functions?: string[];
+    classes?: string[];
+    routes?: RouteItem[];
+  };
+}
+
+export class ApiClientError extends Error {
+  code: string;
+  status: number;
+
+  constructor(message: string, code = 'unknown_error', status = 500) {
+    super(message);
+    this.name = 'ApiClientError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+async function apiFetch<T>(endpoint: string, options?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${endpoint}`, {
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(options?.headers || {}),
+      },
+    });
+  } catch {
+    throw new ApiClientError(
+      'Unable to reach the RepoAtlas API server. Make sure the FastAPI server is running.',
+      'network_error',
+      0,
+    );
+  }
+
+  if (!response.ok) {
+    let code = 'request_failed';
+    let message = `Request failed (${response.status})`;
+    try {
+      const errBody = await response.json();
+      if (errBody?.detail) {
+        if (typeof errBody.detail === 'string') {
+          message = errBody.detail;
+        } else {
+          code = errBody.detail.code || code;
+          message = errBody.detail.message || message;
+        }
+      }
+    } catch {
+      // ignore json parse failure
+    }
+    throw new ApiClientError(message, code, response.status);
+  }
+
+  return response.json() as Promise<T>;
+}
+
+export const apiClient = {
+  createRepo(url: string) {
+    return apiFetch<{ repo_id: string; name: string; url: string }>('/repos', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    });
+  },
+
+  getRepoStatus(repoId: string) {
+    return apiFetch<RepoStatusResponse>(`/repos/${encodeURIComponent(repoId)}/status`);
+  },
+
+  getRepoGraph(repoId: string) {
+    return apiFetch<RepoGraphResponse>(`/repos/${encodeURIComponent(repoId)}/graph`);
+  },
+
+  getRepoFiles(repoId: string, path = '') {
+    const query = path ? `?path=${encodeURIComponent(path)}` : '';
+    return apiFetch<RepoFilesResponse>(`/repos/${encodeURIComponent(repoId)}/files${query}`);
+  },
+
+  getRepoFileContent(repoId: string, path: string) {
+    return apiFetch<RepoFileContentResponse>(
+      `/repos/${encodeURIComponent(repoId)}/file?path=${encodeURIComponent(path)}`,
+    );
+  },
+};

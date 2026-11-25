@@ -1,0 +1,373 @@
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+import httpx
+from dotenv import load_dotenv
+from api.db import SessionLocal, init_db
+from api.models import Repository, RepoComponent, RepoEdge, RepoFile
+from api.parser import parse_file, should_skip_path
+from api.graph_builder import build_architecture_graph, compute_embedding, detect_tech_stack
+
+load_dotenv()
+
+MAX_REPO_SIZE_BYTES = 200 * 1024 * 1024  # 200MB
+
+
+def _update_repo_status(
+    db,
+    repo: Repository,
+    stage: str,
+    progress: int,
+    message: str,
+    files_count: Optional[int] = None,
+    functions_count: Optional[int] = None,
+    error_code: Optional[str] = None,
+):
+    repo.stage = stage
+    repo.progress = progress
+    repo.message = message
+    if files_count is not None:
+        repo.files_count = files_count
+    if functions_count is not None:
+        repo.functions_count = functions_count
+    if error_code is not None:
+        repo.error_code = error_code
+    db.commit()
+
+
+def _get_dir_size(path: Path) -> int:
+    total = 0
+    for root, dirs, files in os.walk(path):
+        if ".git" in dirs:
+            dirs.remove(".git")
+        for f in files:
+            fp = Path(root) / f
+            if not fp.is_symlink():
+                try:
+                    total += fp.stat().st_size
+                except OSError:
+                    pass
+    return total
+
+
+def _check_github_metadata(owner_repo: str) -> Dict[str, Any]:
+    """
+    Optional pre-check against GitHub API for repo existence, private status, size, and default branch.
+    """
+    token = os.getenv("GITHUB_TOKEN", "").strip()
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "RepoAtlas/1.0"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            resp = client.get(f"https://api.github.com/repos/{owner_repo}", headers=headers)
+            if resp.status_code == 200:
+                return {"ok": True, "data": resp.json()}
+            elif resp.status_code == 404:
+                return {"ok": False, "code": "private_repo", "message": "Repository not found or is private."}
+    except Exception:
+        pass
+    return {"ok": True, "data": {}}
+
+
+def process_repository_job(repo_id: str):
+    init_db()
+    db = SessionLocal()
+    repo = db.query(Repository).filter(Repository.id == repo_id).first()
+    if not repo:
+        db.close()
+        return
+
+    temp_dir = Path(tempfile.mkdtemp(prefix=f"repoatlas_{repo_id}_"))
+    try:
+        _update_repo_status(db, repo, "cloning", 10, f"Cloning {repo.name}…")
+
+        meta = _check_github_metadata(repo.name)
+        if not meta.get("ok"):
+            _update_repo_status(
+                db,
+                repo,
+                "error",
+                0,
+                meta.get("message", "Repository not found or is private."),
+                error_code=meta.get("code", "private_repo"),
+            )
+            return
+
+        gh_data = meta.get("data") or {}
+        if gh_data.get("private") and not os.getenv("GITHUB_TOKEN"):
+            _update_repo_status(
+                db,
+                repo,
+                "error",
+                0,
+                "Private repositories require a configured GITHUB_TOKEN.",
+                error_code="private_repo",
+            )
+            return
+
+        # GitHub API size is in KB
+        size_kb = gh_data.get("size", 0)
+        if size_kb and size_kb * 1024 > MAX_REPO_SIZE_BYTES:
+            _update_repo_status(
+                db,
+                repo,
+                "error",
+                0,
+                f"Repository exceeds the 200MB limit ({round(size_kb / 1024, 1)}MB).",
+                error_code="too_large",
+            )
+            return
+
+        if gh_data.get("default_branch"):
+            repo.branch = gh_data["default_branch"]
+            db.commit()
+
+        clone_url = repo.url
+        token = os.getenv("GITHUB_TOKEN", "").strip()
+        if token and clone_url.startswith("https://github.com/"):
+            clone_url = clone_url.replace("https://github.com/", f"https://x-access-token:{token}@github.com/", 1)
+
+        env = os.environ.copy()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+
+        proc = subprocess.run(
+            ["git", "clone", "--depth", "1", clone_url, str(temp_dir / "repo")],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
+
+        if proc.returncode != 0:
+            stderr = (proc.stderr or "").lower()
+            if "authentication failed" in stderr or "repository not found" in stderr or "could not read username" in stderr:
+                _update_repo_status(
+                    db,
+                    repo,
+                    "error",
+                    0,
+                    "Repository is private or does not exist on GitHub.",
+                    error_code="private_repo",
+                )
+            else:
+                _update_repo_status(
+                    db,
+                    repo,
+                    "error",
+                    0,
+                    f"Failed to clone repository: {(proc.stderr or 'git error').strip()[:200]}",
+                    error_code="invalid_url",
+                )
+            return
+
+        repo_path = temp_dir / "repo"
+
+        # Detect branch name from git if not already set from API
+        branch_proc = subprocess.run(
+            ["git", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        if branch_proc.returncode == 0 and branch_proc.stdout.strip():
+            repo.branch = branch_proc.stdout.strip()
+            db.commit()
+
+        dir_size = _get_dir_size(repo_path)
+        if dir_size > MAX_REPO_SIZE_BYTES:
+            _update_repo_status(
+                db,
+                repo,
+                "error",
+                0,
+                f"Cloned repository size ({round(dir_size / (1024 * 1024), 1)}MB) exceeds 200MB limit.",
+                error_code="too_large",
+            )
+            return
+
+        _update_repo_status(db, repo, "parsing", 30, "Parsing AST with tree-sitter…")
+
+        # Collect candidate files and directories
+        candidate_files: List[Tuple[Path, str]] = []
+        dir_paths: List[str] = []
+
+        for root, dirs, files in os.walk(repo_path):
+            rel_root = Path(root).relative_to(repo_path)
+            rel_parts = rel_root.parts
+            # Prune skipped directories in-place
+            dirs[:] = [
+                d for d in sorted(dirs)
+                if not should_skip_path((*rel_parts, d), d)
+            ]
+            for d in dirs:
+                rel_d = str((rel_root / d)).replace("\\", "/")
+                if not rel_d.startswith("."):
+                    dir_paths.append(rel_d)
+
+            for fname in sorted(files):
+                if should_skip_path(rel_parts, fname):
+                    continue
+                fpath = Path(root) / fname
+                if fpath.is_symlink():
+                    continue
+                rel_f = str((rel_root / fname)).replace("\\", "/")
+                candidate_files.append((fpath, rel_f))
+
+        parsed_files: List[Dict[str, Any]] = []
+        total_candidates = max(1, len(candidate_files))
+        running_functions = 0
+
+        for i, (fpath, rel_f) in enumerate(candidate_files):
+            info = parse_file(fpath, rel_f)
+            if info:
+                parsed_files.append(info)
+                running_functions += info.get("functions_count", 0)
+            if i % 25 == 0 or i == total_candidates - 1:
+                pct = 30 + int((i + 1) / total_candidates * 30)
+                _update_repo_status(
+                    db,
+                    repo,
+                    "parsing",
+                    min(60, pct),
+                    f"Parsed {len(parsed_files)} files · {running_functions} functions",
+                    files_count=len(parsed_files),
+                    functions_count=running_functions,
+                )
+
+        if not parsed_files:
+            _update_repo_status(
+                db,
+                repo,
+                "error",
+                0,
+                "No supported source files found in repository.",
+                error_code="parse_failed",
+            )
+            return
+
+        _update_repo_status(
+            db,
+            repo,
+            "graphing",
+            72,
+            "Resolving imports and building component graph…",
+            files_count=len(parsed_files),
+            functions_count=running_functions,
+        )
+
+        graph = build_architecture_graph(repo_path, parsed_files)
+        tech_stack = detect_tech_stack(repo_path, parsed_files)
+
+        _update_repo_status(
+            db,
+            repo,
+            "embedding",
+            88,
+            "Computing component embeddings and saving to PostgreSQL…",
+            files_count=len(parsed_files),
+            functions_count=running_functions,
+        )
+
+        # Clear previous components/edges/files for this repo if re-run
+        db.query(RepoComponent).filter(RepoComponent.repo_id == repo.id).delete()
+        db.query(RepoEdge).filter(RepoEdge.repo_id == repo.id).delete()
+        db.query(RepoFile).filter(RepoFile.repo_id == repo.id).delete()
+
+        for node in graph["nodes"]:
+            emb_text = f"{node['name']} {node['label']} {node['path']} {node['description']} {' '.join(node.get('topFiles', []))}"
+            emb_vec = compute_embedding(emb_text, dim=64)
+            comp = RepoComponent(
+                repo_id=repo.id,
+                node_id=node["id"],
+                name=node["name"],
+                label=node["label"],
+                node_type=node["type"],
+                path=node["path"],
+                files_count=node["files"],
+                functions_count=node.get("functions", 0),
+                language=node["language"],
+                icon=node["icon"],
+                color=node["color"],
+                top_files=node.get("topFiles", []),
+                key_files=node.get("keyFiles", []),
+                routes=node.get("routes", []),
+                db_models=node.get("dbModels", []),
+                description=node.get("description", ""),
+                embedding=emb_vec,
+            )
+            db.add(comp)
+
+        for edge in graph["edges"]:
+            db_edge = RepoEdge(
+                repo_id=repo.id,
+                source=edge["source"],
+                target=edge["target"],
+                label=edge["label"],
+                symbols=edge.get("symbols", []),
+                source_file=edge.get("sourceFile", ""),
+                target_file=edge.get("targetFile", ""),
+            )
+            db.add(db_edge)
+
+        for dpath in dir_paths:
+            db.add(
+                RepoFile(
+                    repo_id=repo.id,
+                    path=dpath,
+                    is_dir=1,
+                    size=0,
+                    functions_count=0,
+                    language="Folder",
+                    content=None,
+                )
+            )
+
+        for pf in parsed_files:
+            db.add(
+                RepoFile(
+                    repo_id=repo.id,
+                    path=pf["path"],
+                    is_dir=0,
+                    size=pf.get("size", 0),
+                    functions_count=pf.get("functions_count", 0),
+                    language=pf.get("language", "Text"),
+                    content=pf.get("content", ""),
+                    metadata_json={
+                        "exports": pf.get("exports", [])[:20],
+                        "functions": pf.get("functions", [])[:20],
+                        "classes": pf.get("classes", [])[:20],
+                        "routes": pf.get("routes", [])[:15],
+                    },
+                )
+            )
+
+        repo.tech_stack = tech_stack
+        repo.graph_data = graph
+        repo.stage = "done"
+        repo.progress = 100
+        repo.message = "Architecture map ready"
+        repo.error_code = None
+        db.commit()
+
+    except Exception as exc:
+        db.rollback()
+        try:
+            repo = db.query(Repository).filter(Repository.id == repo_id).first()
+            if repo:
+                _update_repo_status(
+                    db,
+                    repo,
+                    "error",
+                    0,
+                    f"Failed to parse repository: {str(exc)[:180]}",
+                    error_code="parse_failed",
+                )
+        except Exception:
+            pass
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        db.close()
