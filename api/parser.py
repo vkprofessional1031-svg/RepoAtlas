@@ -1,6 +1,6 @@
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Set, Tuple
 import tree_sitter_python as tspython
 import tree_sitter_javascript as tsjavascript
 import tree_sitter_typescript as tstypescript
@@ -110,6 +110,96 @@ def _node_text(node, source_bytes: bytes) -> str:
     return source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
 
 
+def _add_chunk(
+    chunks: List[Dict[str, Any]],
+    seen_spans: Set[Tuple[int, int]],
+    rel_path: str,
+    symbol_name: str,
+    chunk_type: str,
+    start_line: int,
+    end_line: int,
+    text: str,
+    min_lines: int = 3,
+    max_lines: int = 120,
+) -> None:
+    """
+    Adds a code chunk if it has at least `min_lines` (default 3).
+    If a chunk exceeds `max_lines` (default 120), splits it into sub-chunks of at most 120 lines.
+    """
+    total_lines = end_line - start_line + 1
+    if total_lines < min_lines:
+        return
+    span_key = (start_line, end_line)
+    if span_key in seen_spans:
+        return
+    seen_spans.add(span_key)
+
+    lines = text.splitlines()
+    if len(lines) <= max_lines:
+        chunks.append({
+            "file_path": rel_path,
+            "symbol_name": symbol_name,
+            "chunk_type": chunk_type,
+            "start_line": start_line,
+            "end_line": end_line,
+            "content": text[:6000],
+        })
+    else:
+        part_idx = 1
+        for offset in range(0, len(lines), max_lines):
+            slice_lines = lines[offset : offset + max_lines]
+            if len(slice_lines) < min_lines and part_idx > 1:
+                break
+            sub_start = start_line + offset
+            sub_end = min(end_line, sub_start + len(slice_lines) - 1)
+            sub_name = symbol_name if part_idx == 1 else f"{symbol_name} (part {part_idx})"
+            chunks.append({
+                "file_path": rel_path,
+                "symbol_name": sub_name,
+                "chunk_type": chunk_type,
+                "start_line": sub_start,
+                "end_line": sub_end,
+                "content": "\n".join(slice_lines)[:6000],
+            })
+            part_idx += 1
+
+
+def _build_file_summary_chunk(
+    rel_path: str,
+    source_text: str,
+    imports: List[Dict[str, Any]],
+    exports: List[str],
+    functions: List[str],
+    classes: List[str],
+    routes: List[Dict[str, str]],
+) -> Dict[str, Any]:
+    total_lines = max(1, len(source_text.splitlines()))
+    imp_list = [f"{imp.get('module')} ({', '.join(imp.get('symbols', [])[:4])})" for imp in imports[:12]]
+    exp_list = list(dict.fromkeys([*exports, *functions, *classes]))[:15]
+    route_list = [f"{r['method']} {r['path']}" for r in routes[:8]]
+
+    summary_lines = [
+        f"File: {rel_path}",
+        f"Imports: {', '.join(imp_list) if imp_list else 'none'}",
+        f"Exports & Symbols: {', '.join(exp_list) if exp_list else 'none'}",
+    ]
+    if route_list:
+        summary_lines.append(f"Routes: {', '.join(route_list)}")
+    # Include top non-empty lines of the file for semantic context
+    preview_lines = [line for line in source_text.splitlines()[:25] if line.strip()][:12]
+    if preview_lines:
+        summary_lines.append("Preview:\n" + "\n".join(preview_lines))
+
+    return {
+        "file_path": rel_path,
+        "symbol_name": f"{Path(rel_path).name} (file summary)",
+        "chunk_type": "file_summary",
+        "start_line": 1,
+        "end_line": min(total_lines, 25),
+        "content": "\n".join(summary_lines),
+    }
+
+
 def parse_python_ast(root_node, source_bytes: bytes, source_text: str, rel_path: str) -> Dict[str, Any]:
     imports: List[Dict[str, Any]] = []
     exports: List[str] = []
@@ -117,14 +207,16 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str, rel_path:
     classes: List[str] = []
     symbol_lines: Dict[str, int] = {}
     chunks: List[Dict[str, Any]] = []
+    seen_spans: Set[Tuple[int, int]] = set()
     routes: List[Dict[str, str]] = []
     db_models: List[Dict[str, Any]] = []
     db_usage: List[str] = []
     queue_usage: List[str] = []
 
-    def walk(node, in_type_checking=False):
+    def walk(node, in_type_checking=False, is_top_level=False):
         ntype = node.type
         line_no = node.start_point[0] + 1
+        end_line_no = node.end_point[0] + 1
         if ntype == "if_statement":
             cond = node.child_by_field_name("condition")
             if cond and "TYPE_CHECKING" in _node_text(cond, source_bytes):
@@ -178,14 +270,7 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str, rel_path:
                 symbol_lines.setdefault(fn_name, line_no)
                 if not fn_name.startswith("_"):
                     exports.append(fn_name)
-                chunks.append({
-                    "file_path": rel_path,
-                    "symbol_name": fn_name,
-                    "chunk_type": "function",
-                    "start_line": line_no,
-                    "end_line": node.end_point[0] + 1,
-                    "content": _node_text(node, source_bytes)[:4000],
-                })
+                _add_chunk(chunks, seen_spans, rel_path, fn_name, "function", line_no, end_line_no, _node_text(node, source_bytes))
 
         elif ntype == "class_definition":
             name_node = node.child_by_field_name("name")
@@ -196,15 +281,9 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str, rel_path:
                 if not cls_name.startswith("_"):
                     exports.append(cls_name)
                 cls_text = _node_text(node, source_bytes)
-                chunks.append({
-                    "file_path": rel_path,
-                    "symbol_name": cls_name,
-                    "chunk_type": "class",
-                    "start_line": line_no,
-                    "end_line": node.end_point[0] + 1,
-                    "content": cls_text[:4000],
-                })
-                if any(k in cls_text for k in ("SQLModel", "Base", "DeclarativeBase", "__tablename__", "Field(", "Column(", "Mapped[")):
+                is_orm_model = any(k in cls_text for k in ("SQLModel", "Base", "DeclarativeBase", "__tablename__", "Field(", "Column(", "Mapped["))
+                _add_chunk(chunks, seen_spans, rel_path, cls_name, "model" if is_orm_model else "class", line_no, end_line_no, cls_text)
+                if is_orm_model:
                     fields: List[str] = []
                     for line in cls_text.splitlines()[1:25]:
                         line_s = line.strip()
@@ -235,22 +314,35 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str, rel_path:
             if left and left.type == "identifier":
                 var_name = _node_text(left, source_bytes)
                 symbol_lines.setdefault(var_name, line_no)
+                if is_top_level and not var_name.startswith("_"):
+                    exports.append(var_name)
+                    _add_chunk(chunks, seen_spans, rel_path, var_name, "config", line_no, end_line_no, _node_text(node, source_bytes))
 
         elif ntype == "decorated_definition":
+            route_found = False
             for child in node.children:
                 if child.type == "decorator":
                     dec_text = _node_text(child, source_bytes)
                     m = re.search(r"@(?:app|router|api_router|bp|blueprint)\.(get|post|put|delete|patch|route|api_route|websocket_route)\(\s*['\"]([^'\"]*)['\"]", dec_text, re.IGNORECASE)
                     if m:
                         routes.append({"method": m.group(1).upper(), "path": m.group(2)})
+                        route_found = True
+                elif child.type == "function_definition" and route_found:
+                    name_node = child.child_by_field_name("name")
+                    fn_name = _node_text(name_node, source_bytes) if name_node else "route_handler"
+                    _add_chunk(chunks, seen_spans, rel_path, fn_name, "route_handler", line_no, end_line_no, _node_text(node, source_bytes))
 
         for child in node.children:
-            walk(child, in_type_checking)
+            walk(child, in_type_checking, is_top_level=(node == root_node or ntype == "expression_statement"))
 
-    walk(root_node)
+    walk(root_node, is_top_level=True)
 
     for m in re.finditer(r"\b(?:Route|WebSocketRoute|Mount)\(\s*['\"]([^'\"]+)['\"]", source_text):
         routes.append({"method": "ROUTE", "path": m.group(1)})
+
+    # Always add a file-level summary chunk
+    if len(source_text.splitlines()) >= 3:
+        chunks.append(_build_file_summary_chunk(rel_path, source_text, imports, exports, functions, classes, routes))
 
     has_db_client_import = False
     db_import_details: List[Dict[str, Any]] = []
@@ -261,16 +353,17 @@ def parse_python_ast(root_node, source_bytes: bytes, source_text: str, rel_path:
         syms = imp.get("symbols", [])
         syms_low = {s.lower() for s in syms}
         root_pkg = mod_low.lstrip(".").split(".")[0]
+        is_ext = root_pkg in PY_ORM_MODULES and not mod_low.startswith(".")
         if root_pkg in PY_ORM_MODULES or any(mod_low.endswith(sfx) for sfx in (".db", "core.db", "database")):
             has_db_client_import = True
             db_usage.append("PostgreSQL")
-            db_import_details.append({"line": imp.get("line", 1), "symbol": syms[0] if syms else root_pkg, "module": imp["module"]})
+            db_import_details.append({"line": imp.get("line", 1), "symbol": syms[0] if syms else root_pkg, "module": imp["module"], "external": is_ext})
         elif ("session" in syms_low or "engine" in syms_low or "sessiondep" in syms_low) and any(
             k in mod_low for k in ("db", "deps", "database", "sql")
         ):
             has_db_client_import = True
             db_usage.append("PostgreSQL")
-            db_import_details.append({"line": imp.get("line", 1), "symbol": syms[0] if syms else "Session", "module": imp["module"]})
+            db_import_details.append({"line": imp.get("line", 1), "symbol": syms[0] if syms else "Session", "module": imp["module"], "external": False})
         if root_pkg in ("redis", "aioredis"):
             db_usage.append("Redis")
         if root_pkg in ("celery", "rq", "dramatiq", "huey", "arq"):
@@ -300,6 +393,7 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
     symbol_lines: Dict[str, int] = {}
     reexports: List[Dict[str, Any]] = []
     chunks: List[Dict[str, Any]] = []
+    seen_spans: Set[Tuple[int, int]] = set()
     routes: List[Dict[str, str]] = []
     db_models: List[Dict[str, Any]] = []
     db_usage: List[str] = []
@@ -307,9 +401,12 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
 
     is_dts = rel_path.endswith(".d.ts")
 
-    def walk(node):
+    def walk(node, is_top_level=False):
         ntype = node.type
         line_no = node.start_point[0] + 1
+        end_line_no = node.end_point[0] + 1
+        is_top = is_top_level or ntype in ("program", "export_statement")
+
         if ntype == "import_statement":
             text = _node_text(node, source_bytes).strip()
             is_stmt_type_only = is_dts or bool(re.match(r"^import\s+type\b", text))
@@ -399,14 +496,8 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
                 if fn_name and fn_name not in ("constructor",):
                     functions.append(fn_name)
                     symbol_lines.setdefault(fn_name, line_no)
-                    chunks.append({
-                        "file_path": rel_path,
-                        "symbol_name": fn_name,
-                        "chunk_type": "function",
-                        "start_line": line_no,
-                        "end_line": node.end_point[0] + 1,
-                        "content": _node_text(node, source_bytes)[:4000],
-                    })
+                    ctype = "route_handler" if fn_name in ("GET", "POST", "PUT", "DELETE", "PATCH") else ("component" if fn_name[0].isupper() and rel_path.endswith((".tsx", ".jsx")) else "function")
+                    _add_chunk(chunks, seen_spans, rel_path, fn_name, ctype, line_no, end_line_no, _node_text(node, source_bytes))
 
         elif ntype == "variable_declarator":
             name_node = node.child_by_field_name("name")
@@ -415,23 +506,22 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
                 var_name = _node_text(name_node, source_bytes)
                 if re.match(r"^[a-zA-Z_$][a-zA-Z0-9_$]*$", var_name):
                     symbol_lines.setdefault(var_name, line_no)
+                    full_decl_text = _node_text(node, source_bytes)
                     if val_node and val_node.type in ("arrow_function", "function_expression", "call_expression"):
                         functions.append(var_name)
-                        if val_node.type in ("arrow_function", "function_expression"):
-                            chunks.append({
-                                "file_path": rel_path,
-                                "symbol_name": var_name,
-                                "chunk_type": "function",
-                                "start_line": line_no,
-                                "end_line": node.end_point[0] + 1,
-                                "content": _node_text(node, source_bytes)[:4000],
-                            })
+                        if val_node.type in ("arrow_function", "function_expression") or is_top:
+                            ctype = "component" if var_name[0].isupper() and rel_path.endswith((".tsx", ".jsx")) else ("config" if val_node.type == "call_expression" else "function")
+                            _add_chunk(chunks, seen_spans, rel_path, var_name, ctype, line_no, end_line_no, full_decl_text)
+                    elif is_top and val_node:
+                        # Top-level const/let objects, arrays, exported configs (e.g. authOptions, siteConfig, proPlan, dashboardConfig)
+                        _add_chunk(chunks, seen_spans, rel_path, var_name, "config", line_no, end_line_no, full_decl_text)
 
         elif ntype in ("type_alias_declaration", "interface_declaration", "enum_declaration"):
             name_node = node.child_by_field_name("name")
             if name_node:
                 t_name = _node_text(name_node, source_bytes)
                 symbol_lines.setdefault(t_name, line_no)
+                _add_chunk(chunks, seen_spans, rel_path, t_name, "type", line_no, end_line_no, _node_text(node, source_bytes))
 
         elif ntype == "class_declaration":
             name_node = node.child_by_field_name("name")
@@ -439,19 +529,13 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
                 cls_name = _node_text(name_node, source_bytes)
                 classes.append(cls_name)
                 symbol_lines.setdefault(cls_name, line_no)
-                chunks.append({
-                    "file_path": rel_path,
-                    "symbol_name": cls_name,
-                    "chunk_type": "class",
-                    "start_line": line_no,
-                    "end_line": node.end_point[0] + 1,
-                    "content": _node_text(node, source_bytes)[:4000],
-                })
+                _add_chunk(chunks, seen_spans, rel_path, cls_name, "class", line_no, end_line_no, _node_text(node, source_bytes))
 
+        child_is_top = ntype == "program" or (is_top_level and ntype in ("export_statement", "lexical_declaration", "variable_declaration"))
         for child in node.children:
-            walk(child)
+            walk(child, is_top_level=child_is_top)
 
-    walk(root_node)
+    walk(root_node, is_top_level=True)
 
     for m in re.finditer(r"\b(?:app|router)\.(get|post|put|delete|patch)\(\s*['\"`]([^'\"`]+)['\"`]", source_text):
         routes.append({"method": m.group(1).upper(), "path": m.group(2)})
@@ -468,6 +552,10 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
         symbol_lines.setdefault(tname.title(), line_no)
         db_models.append({"name": tname, "class_name": tname.title(), "line": line_no, "fields": ["id · uuid · PK", "created_at · timestamp"]})
 
+    # Always add a file-level summary chunk
+    if len(source_text.splitlines()) >= 3:
+        chunks.append(_build_file_summary_chunk(rel_path, source_text, imports, exports, functions, classes, routes))
+
     has_db_client_import = False
     db_import_details: List[Dict[str, Any]] = []
     for imp in imports:
@@ -480,11 +568,11 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
             if "prismaclient" in val_syms_low or "prisma" in val_syms_low:
                 has_db_client_import = True
                 db_usage.append("PostgreSQL")
-                db_import_details.append({"line": imp.get("line", 1), "symbol": "PrismaClient", "module": imp["module"]})
+                db_import_details.append({"line": imp.get("line", 1), "symbol": "PrismaClient", "module": imp["module"], "external": True})
         elif any(mod_low == orm or mod_low.startswith(orm + "/") for orm in TS_ORM_MODULES):
             has_db_client_import = True
             db_usage.append("PostgreSQL")
-            db_import_details.append({"line": imp.get("line", 1), "symbol": val_syms[0] if val_syms else "db", "module": imp["module"]})
+            db_import_details.append({"line": imp.get("line", 1), "symbol": val_syms[0] if val_syms else "db", "module": imp["module"], "external": True})
         elif any(
             mod_low.endswith(sfx) or f"{sfx}/" in mod_low
             for sfx in ("/db", "/prisma", "/database", "lib/db", "server/db")
@@ -492,7 +580,7 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
             has_db_client_import = True
             db_usage.append("PostgreSQL")
             sym = next((s for s in val_syms if s.lower() in ("db", "prisma", "pool", "client")), val_syms[0] if val_syms else "db")
-            db_import_details.append({"line": imp.get("line", 1), "symbol": sym, "module": imp["module"]})
+            db_import_details.append({"line": imp.get("line", 1), "symbol": sym, "module": imp["module"], "external": False})
         if mod_low in ("ioredis", "redis", "@upstash/redis"):
             db_usage.append("Redis")
         if mod_low in ("bullmq", "inngest", "@upstash/qstash", "amqplib"):
@@ -515,14 +603,20 @@ def parse_ts_js_ast(root_node, source_bytes: bytes, source_text: str, rel_path: 
     }
 
 
-def parse_prisma_schema(source_text: str) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+def parse_prisma_schema(source_text: str, rel_path: str) -> Tuple[List[Dict[str, Any]], Dict[str, int], List[Dict[str, Any]]]:
     models: List[Dict[str, Any]] = []
     symbol_lines: Dict[str, int] = {}
+    chunks: List[Dict[str, Any]] = []
+    seen_spans: Set[Tuple[int, int]] = set()
+
     for m in re.finditer(r"model\s+([A-Za-z0-9_]+)\s*\{([^}]+)\}", source_text):
         cls_name = m.group(1)
         body = m.group(2)
-        line_no = source_text[: m.start()].count("\n") + 1
-        symbol_lines[cls_name] = line_no
+        start_line = source_text[: m.start()].count("\n") + 1
+        end_line = source_text[: m.end()].count("\n") + 1
+        symbol_lines[cls_name] = start_line
+        _add_chunk(chunks, seen_spans, rel_path, cls_name, "prisma_model", start_line, end_line, m.group(0))
+
         fields: List[str] = []
         for line in body.splitlines():
             line_s = line.strip()
@@ -538,10 +632,36 @@ def parse_prisma_schema(source_text: str) -> Tuple[List[Dict[str, Any]], Dict[st
             models.append({
                 "name": cls_name.lower() + ("s" if not cls_name.lower().endswith("s") else ""),
                 "class_name": cls_name,
-                "line": line_no,
+                "line": start_line,
                 "fields": fields[:6],
             })
-    return models, symbol_lines
+
+    if len(source_text.splitlines()) >= 3:
+        chunks.append(
+            _build_file_summary_chunk(
+                rel_path,
+                source_text,
+                [],
+                [m["class_name"] for m in models],
+                [],
+                [m["class_name"] for m in models],
+                [],
+            )
+        )
+    return models, symbol_lines, chunks
+
+
+def parse_sql_chunks(source_text: str, rel_path: str) -> List[Dict[str, Any]]:
+    chunks: List[Dict[str, Any]] = []
+    seen_spans: Set[Tuple[int, int]] = set()
+    for m in re.finditer(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_.\"']+)\s*\(([\s\S]*?)\);", source_text, re.IGNORECASE):
+        tname = m.group(1).strip("\"'")
+        start_line = source_text[: m.start()].count("\n") + 1
+        end_line = source_text[: m.end()].count("\n") + 1
+        _add_chunk(chunks, seen_spans, rel_path, tname, "sql_model", start_line, end_line, m.group(0))
+    if len(source_text.splitlines()) >= 3:
+        chunks.append(_build_file_summary_chunk(rel_path, source_text, [], [], [], [], []))
+    return chunks
 
 
 def parse_file(file_path: Path, rel_path: str) -> Dict[str, Any]:
@@ -577,10 +697,11 @@ def parse_file(file_path: Path, rel_path: str) -> Dict[str, Any]:
         lang_name = OTHER_KNOWN_EXTENSIONS.get(ext, "Text")
         if file_path.name.lower().startswith("dockerfile"):
             lang_name = "Docker"
-        prisma_models, prisma_sym_lines = parse_prisma_schema(text) if ext == ".prisma" else ([], {})
+        prisma_models, prisma_sym_lines, prisma_chunks = parse_prisma_schema(text, rel_path) if ext == ".prisma" else ([], {}, [])
+        sql_chunks = parse_sql_chunks(text, rel_path) if ext == ".sql" else []
         is_db_schema = bool(prisma_models) or ext == ".sql"
         db_import_details = (
-            [{"line": m["line"], "symbol": m["class_name"], "module": rel_path} for m in prisma_models]
+            [{"line": m["line"], "symbol": m["class_name"], "module": rel_path, "external": False} for m in prisma_models]
             if prisma_models
             else []
         )
@@ -596,7 +717,7 @@ def parse_file(file_path: Path, rel_path: str) -> Dict[str, Any]:
             "classes": [m["class_name"] for m in prisma_models],
             "symbol_lines": prisma_sym_lines,
             "reexports": [],
-            "chunks": [],
+            "chunks": prisma_chunks or sql_chunks,
             "routes": [],
             "db_models": prisma_models,
             "db_usage": ["PostgreSQL"] if is_db_schema else [],

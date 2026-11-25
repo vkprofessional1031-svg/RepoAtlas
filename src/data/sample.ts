@@ -1,4 +1,4 @@
-import { EdgeEvidenceItem, FileTreeEntry, KeyFileItem } from '../api/client';
+import { ChatCitation, EdgeEvidenceItem, FileTreeEntry, KeyFileItem } from '../api/client';
 import type { IconName } from '../components/Icon';
 
 export interface GraphNode {
@@ -33,7 +33,14 @@ export interface GraphEdge {
   evidence?: EdgeEvidenceItem[];
 }
 
-export type Message = { role: 'user'; text: string } | { role: 'atlas'; text: string; citation: string; nodeId: string };
+export type Message =
+  | { role: 'user'; text: string }
+  | {
+      role: 'atlas';
+      text: string;
+      citations: ChatCitation[];
+      nodeIds?: string[];
+    };
 
 export const SAMPLE_NODES: GraphNode[] = [
   { id: 'web', name: 'Next.js Frontend', label: 'FRONTEND', path: '/apps/web', files: 48, functions: 86, language: 'TypeScript', icon: 'globe', x: 280, y: 38, color: '#a5b4fc', topFiles: ['index.ts', 'handlers.ts'] },

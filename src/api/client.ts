@@ -58,8 +58,16 @@ export interface EdgeEvidenceItem {
   source_file: string;
   source_line: number;
   target_file: string;
-  target_line: number;
+  target_line: number | null;
   symbol: string;
+  external?: boolean;
+}
+
+export interface ChatCitation {
+  file: string;
+  start_line: number;
+  end_line: number;
+  node_id: string;
 }
 
 export interface ApiGraphEdge {
@@ -194,5 +202,57 @@ export const apiClient = {
     return apiFetch<RepoFileContentResponse>(
       `/repos/${encodeURIComponent(repoId)}/file?path=${encodeURIComponent(path)}`,
     );
+  },
+
+  async streamRepoChat(
+    repoId: string,
+    message: string,
+    history: { role: string; text: string }[],
+    callbacks: {
+      onToken: (token: string) => void;
+      onFlow: (nodeIds: string[]) => void;
+      onDone: (payload: { text: string; citations: ChatCitation[]; node_ids?: string[] }) => void;
+      onError: (err: string) => void;
+    },
+  ) {
+    try {
+      const response = await fetch(`${API_BASE_URL}/repos/${encodeURIComponent(repoId)}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message, history }),
+      });
+      if (!response.ok || !response.body) {
+        callbacks.onError(`Chat request failed (${response.status})`);
+        return;
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop() || '';
+        for (const part of parts) {
+          const line = part.trim();
+          if (!line.startsWith('data: ')) continue;
+          try {
+            const evt = JSON.parse(line.slice(6));
+            if (evt.type === 'token' && evt.text) {
+              callbacks.onToken(evt.text);
+            } else if (evt.type === 'flow' && Array.isArray(evt.node_ids)) {
+              callbacks.onFlow(evt.node_ids);
+            } else if (evt.type === 'done') {
+              callbacks.onDone(evt);
+            }
+          } catch {
+            // ignore partial JSON
+          }
+        }
+      }
+    } catch (err) {
+      callbacks.onError(err instanceof Error ? err.message : 'Failed to stream response');
+    }
   },
 };

@@ -1,11 +1,21 @@
+import { useEffect, useRef } from 'react';
 import { button, primary } from '../styles/tokens';
 import { Modal } from './Modal';
+
+export interface FileModalState {
+  path: string;
+  content: string;
+  language: string;
+  loading: boolean;
+  startLine?: number;
+  endLine?: number;
+}
 
 interface WorkspaceModalsProps {
   modal: string;
   setModal: (m: string | null) => void;
-  fileContentModal: { path: string; content: string; language: string; loading: boolean } | null;
-  setFileContentModal: (v: { path: string; content: string; language: string; loading: boolean } | null) => void;
+  fileContentModal: FileModalState | null;
+  setFileContentModal: (v: FileModalState | null) => void;
   discardChange: () => void;
   setPending: (p: boolean) => void;
   setMode: (m: string) => void;
@@ -32,6 +42,20 @@ export function ReviewChangeModal({
   setSidebar,
   setScreen,
 }: WorkspaceModalsProps) {
+  const highlightRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (fileContentModal && !fileContentModal.loading && fileContentModal.startLine) {
+      window.setTimeout(() => {
+        highlightRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }, 60);
+    }
+  }, [fileContentModal]);
+
+  const startL = fileContentModal?.startLine;
+  const endL = fileContentModal?.endLine || startL;
+  const lines = (fileContentModal?.content || '').split('\n');
+
   return (
     <Modal
       title={modal}
@@ -141,10 +165,28 @@ export function ReviewChangeModal({
         <>
           <p className="mb-4 text-sm text-[var(--atlas-muted)]">
             {fileContentModal?.language || 'Source'} · {fileContentModal?.path || modal}
+            {startL ? ` (lines ${startL}${endL && endL !== startL ? `–${endL}` : ''})` : ''}
           </p>
-          <pre className="max-h-[50vh] overflow-auto rounded-xl bg-black/25 p-5 font-mono text-xs leading-6 text-violet-200 light:text-violet-800">
-            {fileContentModal?.loading ? 'Loading file content…' : fileContentModal?.content || ''}
-          </pre>
+          {fileContentModal?.loading ? (
+            <pre className="max-h-[50vh] overflow-auto rounded-xl bg-black/25 p-5 font-mono text-xs leading-6 text-violet-200 light:text-violet-800">Loading file content…</pre>
+          ) : (
+            <div className="max-h-[50vh] overflow-auto rounded-xl bg-black/25 p-4 font-mono text-xs leading-6">
+              {lines.map((lineText, idx) => {
+                const lineNum = idx + 1;
+                const isHighlighted = Boolean(startL && endL && lineNum >= startL && lineNum <= endL);
+                return (
+                  <div
+                    key={lineNum}
+                    ref={lineNum === startL ? highlightRef : undefined}
+                    className={`flex gap-4 px-2 ${isHighlighted ? 'rounded bg-cyan-300/15 text-cyan-100 light:bg-cyan-500/20 light:text-slate-950' : 'text-violet-200 light:text-violet-800'}`}
+                  >
+                    <span className="w-9 shrink-0 select-none text-right text-[var(--atlas-muted)] opacity-60">{lineNum}</span>
+                    <span className="whitespace-pre">{lineText || ' '}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </>
       ) : (
         <div className="space-y-5 text-sm leading-7 text-[var(--atlas-muted)]">

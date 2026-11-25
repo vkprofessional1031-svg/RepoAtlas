@@ -858,29 +858,33 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
                                 "symbol": sym,
                             })
                 else:
-                    for det in details or [{"line": 1, "symbol": "db"}]:
+                    for det in details or [{"line": 1, "symbol": "db", "external": False}]:
                         sym = det["symbol"]
                         s_line = det["line"]
+                        is_ext = bool(det.get("external", False))
                         edge_symbols[pair][sym] += 1
-                        # If source file IS the db client file itself (e.g. lib/db.ts importing PrismaClient), point target to schema.prisma if present, else lib/db.ts definition line
-                        if db_client_target and f["path"] == db_client_target[0] and db_schema_target:
-                            tgt_f, tgt_l, _ = db_schema_target
+                        if is_ext:
+                            tgt_f = det.get("module") or "@prisma/client"
+                            tgt_l = None
                         elif db_client_target:
                             tgt_f, tgt_l, _ = db_client_target
                         elif db_schema_target:
                             tgt_f, tgt_l, _ = db_schema_target
                         else:
                             tgt_f, tgt_l = f["path"], s_line
-                        ev_key = (f["path"], s_line, tgt_f, sym)
+                        ev_key = (f["path"], s_line, str(tgt_f), sym)
                         if ev_key not in seen_evidence_keys[pair]:
                             seen_evidence_keys[pair].add(ev_key)
-                            edge_evidence[pair].append({
+                            ev_obj: Dict[str, Any] = {
                                 "source_file": f["path"],
                                 "source_line": s_line,
                                 "target_file": tgt_f,
                                 "target_line": tgt_l,
                                 "symbol": sym,
-                            })
+                            }
+                            if is_ext:
+                                ev_obj["external"] = True
+                            edge_evidence[pair].append(ev_obj)
 
         if redis_node_id and src_nid != redis_node_id:
             if "Redis" in f.get("db_usage", []):
@@ -942,7 +946,13 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
         primary_ev = ev_sorted[0] if ev_sorted else None
 
         src_file = f"{primary_ev['source_file']}:{primary_ev['source_line']}" if primary_ev else "index:1"
-        tgt_file = f"{primary_ev['target_file']}:{primary_ev['target_line']}" if primary_ev else "index:1"
+        if primary_ev:
+            if primary_ev.get("external") or primary_ev.get("target_line") is None:
+                tgt_file = f"{primary_ev['target_file']} (external)"
+            else:
+                tgt_file = f"{primary_ev['target_file']}:{primary_ev['target_line']}"
+        else:
+            tgt_file = "index:1"
 
         edges.append({
             "source": src,

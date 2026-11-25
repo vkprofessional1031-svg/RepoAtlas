@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { ChatCitation } from './api/client';
 import { CommandPalette } from './components/CommandPalette';
 import { EmptyState } from './components/EmptyState';
 import { GraphCanvas } from './components/GraphCanvas';
@@ -57,18 +58,22 @@ export default function App() {
   const canvasWidth = canvasRef.current?.clientWidth || 800;
   const canvasHeight = canvasRef.current?.clientHeight || 600;
 
-  function citeNode(id: string) {
-    const target = s.nodes.find(item => item.id === id) || s.nodes[0];
-    if (!target) return;
-    s.setSelected(target.id);
-    s.setView('System');
-    s.setDetail(false);
-    s.setMode('Explore');
-    s.setEdgeDetail(null);
-    const el = canvasRef.current;
-    const n = { ...target, ...(s.positions[target.id] || {}) };
-    if (el) s.setPan({ x: -(n.x + 115 - 395) * s.zoom, y: el.clientHeight / 2 - 64 - (n.y + 75) * s.zoom });
-    s.setPulse({ id: target.id, key: Date.now() });
+  function handleSelectCitation(c: ChatCitation) {
+    const target = s.nodes.find(item => item.id === c.node_id) || s.nodes[0];
+    if (target) {
+      s.setSelected(target.id);
+      s.setView('System');
+      s.setDetail(false);
+      s.setMode('Explore');
+      s.setEdgeDetail(null);
+      const el = canvasRef.current;
+      const n = { ...target, ...(s.positions[target.id] || {}) };
+      if (el) s.setPan({ x: -(n.x + 115 - 395) * s.zoom, y: el.clientHeight / 2 - 64 - (n.y + 75) * s.zoom });
+      s.setPulse({ id: target.id, key: Date.now() });
+    }
+    if (c.file) {
+      s.openFilePreview(c.file, c.start_line, c.end_line);
+    }
   }
 
   function resetWorkspace() {
@@ -103,6 +108,8 @@ export default function App() {
       riskColor={riskColor}
       loginTrail={s.loginTrail}
       loginStep={s.loginStep}
+      trailNodeIds={s.trailNodeIds}
+      trailEdgeIndices={s.trailEdgeIndices}
       hoverNode={s.hoverNode}
       setHoverNode={s.setHoverNode}
       hoverEdge={s.hoverEdge}
@@ -206,7 +213,7 @@ export default function App() {
           affected={affected}
           riskColor={riskColor}
           positioned={positioned}
-          citeNode={citeNode}
+          onSelectCitation={handleSelectCitation}
           renderMap={renderMap}
         />
       )}

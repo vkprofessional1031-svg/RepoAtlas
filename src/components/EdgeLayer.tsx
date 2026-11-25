@@ -10,6 +10,7 @@ interface EdgeLayerProps {
   impact: boolean;
   loginTrail: boolean;
   loginStep: number;
+  trailEdgeIndices?: number[];
   hoverEdge: number | null;
   setHoverEdge: (idx: number | null) => void;
   edgeDetail: number | null;
@@ -28,6 +29,7 @@ export function EdgeLayer({
   impact,
   loginTrail,
   loginStep,
+  trailEdgeIndices,
   hoverEdge,
   setHoverEdge,
   edgeDetail,
@@ -36,6 +38,7 @@ export function EdgeLayer({
   riskColor,
   view,
 }: EdgeLayerProps) {
+  const activeTrailEdges = trailEdgeIndices && trailEdgeIndices.length > 0 ? trailEdgeIndices : loginEdges;
   return (
     <svg className="absolute inset-0 h-full w-full overflow-visible" role="img" aria-label={`Architecture: ${renderNodes.length} components and ${renderConnections.length} dependencies`}>
       <defs>
@@ -50,7 +53,7 @@ export function EdgeLayer({
         const { sameRow, x1, y1, x2, y2 } = edgePoints(from, to);
         const path = `M${x1} ${y1} C${x1} ${y1 + (sameRow ? 0 : 30)},${x2} ${y2 - (sameRow ? 0 : 30)},${x2} ${y2}`;
         const onImpactPath = distances[from.id] !== undefined && distances[to.id] !== undefined && distances[from.id] === distances[to.id] + 1;
-        const step = loginEdges.indexOf(i) + 1;
+        const step = activeTrailEdges.indexOf(i) + 1;
         const trail = loginTrail && step > 0 && loginStep >= step && !impact;
         const color =
           hoverEdge === i || edgeDetail === i

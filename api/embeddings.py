@@ -78,9 +78,23 @@ def get_embedding_dimension() -> int:
     return get_embedding_config()["dimension"]
 
 
-def embed_texts(texts: List[str]) -> Tuple[Optional[List[List[float]]], int]:
+def _apply_nomic_prefix(texts: List[str], model: str, input_type: str) -> List[str]:
+    if "nomic" not in model.lower():
+        return texts
+    prefix = "search_query: " if input_type == "query" else "search_document: "
+    out: List[str] = []
+    for t in texts:
+        if t.startswith("search_document: ") or t.startswith("search_query: "):
+            out.append(t)
+        else:
+            out.append(f"{prefix}{t}")
+    return out
+
+
+def embed_texts(texts: List[str], input_type: str = "document") -> Tuple[Optional[List[List[float]]], int]:
     """
     Embeds a list of texts in batches using the configured provider (ollama, openai, voyage).
+    Applies nomic prefixes ('search_document: ' for chunks, 'search_query: ' for queries) when using nomic models.
     Detects the actual vector dimension from the first response and returns (vectors, detected_dim).
     """
     global _DETECTED_DIMENSION
@@ -93,13 +107,14 @@ def embed_texts(texts: List[str]) -> Tuple[Optional[List[List[float]]], int]:
     api_key = cfg["api_key"]
     ollama_url = cfg["ollama_url"]
 
+    prefixed_texts = _apply_nomic_prefix(texts, model, input_type)
     results: List[List[float]] = []
     detected_dim: int = cfg["dimension"]
     batch_size = 64
 
     with httpx.Client(timeout=60.0) as client:
-        for i in range(0, len(texts), batch_size):
-            batch = [t[:6000] if t else " " for t in texts[i : i + batch_size]]
+        for i in range(0, len(prefixed_texts), batch_size):
+            batch = [t[:6000] if t else " " for t in prefixed_texts[i : i + batch_size]]
             if provider == "ollama":
                 resp = client.post(
                     f"{ollama_url}/api/embed",
@@ -135,7 +150,7 @@ def embed_texts(texts: List[str]) -> Tuple[Optional[List[List[float]]], int]:
                         "Authorization": f"Bearer {api_key}",
                         "Content-Type": "application/json",
                     },
-                    json={"input": batch, "model": model, "input_type": "document"},
+                    json={"input": batch, "model": model, "input_type": input_type},
                 )
                 resp.raise_for_status()
                 data = resp.json().get("data", [])

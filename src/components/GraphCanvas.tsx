@@ -28,6 +28,8 @@ interface GraphCanvasProps {
   riskColor: (id: string) => string;
   loginTrail: boolean;
   loginStep: number;
+  trailNodeIds?: string[];
+  trailEdgeIndices?: number[];
   hoverNode: string | null;
   setHoverNode: (id: string | null) => void;
   hoverEdge: number | null;
@@ -62,6 +64,8 @@ export function GraphCanvas({
   riskColor,
   loginTrail,
   loginStep,
+  trailNodeIds,
+  trailEdgeIndices,
   hoverNode,
   setHoverNode,
   hoverEdge,
@@ -104,6 +108,7 @@ export function GraphCanvas({
           impact={impact}
           loginTrail={loginTrail}
           loginStep={loginStep}
+          trailEdgeIndices={trailEdgeIndices}
           hoverEdge={hoverEdge}
           setHoverEdge={setHoverEdge}
           edgeDetail={edgeDetail}
@@ -123,6 +128,7 @@ export function GraphCanvas({
             distances={distances}
             riskColor={riskColor}
             loginTrail={loginTrail}
+            trailNodeIds={trailNodeIds}
             hoverNode={hoverNode}
             setHoverNode={setHoverNode}
             selected={selected}
@@ -166,7 +172,7 @@ export function GraphCanvas({
               {edges[edgeDetail].evidence!.slice(0, 4).map((ev, idx) => (
                 <p key={idx} className="break-all">
                   <span className="text-violet-200 light:text-violet-800">{ev.symbol}</span>: {ev.source_file}:{ev.source_line}
-                  <br />→ {ev.target_file}:{ev.target_line}
+                  <br />→ {ev.external || ev.target_line === null ? `${ev.target_file} (external)` : `${ev.target_file}:${ev.target_line}`}
                 </p>
               ))}
             </div>

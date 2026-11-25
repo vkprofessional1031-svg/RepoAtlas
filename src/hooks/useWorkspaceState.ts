@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { apiClient } from '../api/client';
+import { apiClient, ChatCitation } from '../api/client';
+import { FileModalState } from '../components/ReviewChangeModal';
 import { Message } from '../data/sample';
 import { nodeSubtext } from '../lib/layout';
 import { useRepoIndexing } from './useRepoIndexing';
@@ -9,7 +10,7 @@ export function useWorkspaceState() {
   const [light, setLight] = useState(false);
   const [pending, setPending] = useState(false);
   const [pulse, setPulse] = useState<{ id: string; key: number } | null>(null);
-  const [fileContentModal, setFileContentModal] = useState<{ path: string; content: string; language: string; loading: boolean } | null>(null);
+  const [fileContentModal, setFileContentModal] = useState<FileModalState | null>(null);
   const [view, setView] = useState('System');
   const [mode, setMode] = useState('Explore');
   const [sidebar, setSidebar] = useState(true);
@@ -29,6 +30,8 @@ export function useWorkspaceState() {
   const [hoverEdge, setHoverEdge] = useState<number | null>(null);
   const [loginTrail, setLoginTrail] = useState(false);
   const [loginStep, setLoginStep] = useState(0);
+  const [trailNodeIds, setTrailNodeIds] = useState<string[]>([]);
+  const [trailEdgeIndices, setTrailEdgeIndices] = useState<number[]>([]);
 
   const notify = (text: string) => {
     setToast(text);
@@ -47,14 +50,15 @@ export function useWorkspaceState() {
   useEffect(() => {
     setLoginStep(0);
     if (!loginTrail) return;
+    const totalSteps = Math.max(4, trailEdgeIndices.length || 4);
     let step = 0;
     const timer = window.setInterval(() => {
       step++;
       setLoginStep(step);
-      if (step === 4) window.clearInterval(timer);
+      if (step >= totalSteps) window.clearInterval(timer);
     }, 650);
     return () => window.clearInterval(timer);
-  }, [loginTrail]);
+  }, [loginTrail, trailEdgeIndices]);
 
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
@@ -67,7 +71,7 @@ export function useWorkspaceState() {
     return () => window.removeEventListener('keydown', key);
   }, []);
 
-  async function openFilePreview(filePath: string) {
+  async function openFilePreview(filePath: string, startLine?: number, endLine?: number) {
     const cleanPath = filePath.replace(/^\/+/, '');
     setModal(filePath.startsWith('/') ? filePath : `/${filePath}`);
     if (!indexing.activeRepoId) {
@@ -75,17 +79,46 @@ export function useWorkspaceState() {
         path: cleanPath,
         language: 'TypeScript',
         loading: false,
+        startLine,
+        endLine,
         content: `export async function handler(request: Request) {\n  const session = await validateSession(request);\n  if (!session) return unauthorized();\n\n  return { user: session.user, status: "ok" };\n}`,
       });
       return;
     }
-    setFileContentModal({ path: cleanPath, content: '', language: '', loading: true });
+    setFileContentModal({ path: cleanPath, content: '', language: '', loading: true, startLine, endLine });
     try {
       const res = await apiClient.getRepoFileContent(indexing.activeRepoId, cleanPath);
-      setFileContentModal({ path: res.path, content: res.content || '// Empty file', language: res.language, loading: false });
+      setFileContentModal({ path: res.path, content: res.content || '// Empty file', language: res.language, loading: false, startLine, endLine });
     } catch (err) {
-      setFileContentModal({ path: cleanPath, content: err instanceof Error ? `// ${err.message}` : '// Could not load file content', language: 'Text', loading: false });
+      setFileContentModal({
+        path: cleanPath,
+        content: err instanceof Error ? `// ${err.message}` : '// Could not load file content',
+        language: 'Text',
+        loading: false,
+        startLine,
+        endLine,
+      });
     }
+  }
+
+  function triggerFlowTrail(nodeIds: string[]) {
+    if (!nodeIds || nodeIds.length < 2) return;
+    const matchedEdgeIdxs: number[] = [];
+    for (let i = 0; i < nodeIds.length - 1; i++) {
+      const a = nodeIds[i];
+      const b = nodeIds[i + 1];
+      const eIdx = indexing.edges.findIndex(e => (e.sourceId === a && e.targetId === b) || (e.sourceId === b && e.targetId === a));
+      if (eIdx !== -1 && !matchedEdgeIdxs.includes(eIdx)) {
+        matchedEdgeIdxs.push(eIdx);
+      }
+    }
+    setTrailNodeIds(nodeIds);
+    setTrailEdgeIndices(matchedEdgeIdxs);
+    setLoginTrail(false);
+    window.setTimeout(() => setLoginTrail(true), 30);
+    setView('System');
+    setMode('Explore');
+    indexing.setDetail(false);
   }
 
   function proposeChange() {
@@ -104,58 +137,89 @@ export function useWorkspaceState() {
     notify('Change request discarded');
   }
 
-  function ask(text: string) {
-    if (!text.trim()) return;
+  async function ask(text: string) {
+    if (!text.trim() || thinking) return;
+    const q = text.trim();
     setInput('');
     setChatOpen(true);
-    setMessages(v => [...v, { role: 'user', text }]);
-    if (/add|implement|rate limit/i.test(text)) {
-      const apiNode = indexing.nodes.find(n => n.id.includes('api') || n.label.includes('API')) || indexing.nodes[0];
-      setMessages(v => [
-        ...v,
-        {
-          role: 'atlas',
-          text: `Proposed a Redis-backed rate limiter for ${apiNode?.name || 'API Gateway'}. Review the two-file change before approving.`,
-          citation: `${(apiNode?.path || '/api').slice(1)}/${topFiles(apiNode?.id || 'api')[0]}:12`,
-          nodeId: apiNode?.id || 'api',
-        },
-      ]);
-      proposeChange();
+    const historySnapshot = messages.map(m => ({ role: m.role, text: m.text }));
+    setMessages(v => [...v, { role: 'user', text: q }]);
+
+    if (!indexing.activeRepoId) {
+      // Sample workspace fallback when exploring sample without backend repo_id
+      setThinking(true);
+      window.setTimeout(() => {
+        if (/login|flow/i.test(q)) {
+          setTrailNodeIds(['web', 'api', 'auth', 'redis', 'db']);
+          setTrailEdgeIndices([0, 1, 4, 5]);
+          setLoginTrail(false);
+          window.setTimeout(() => setLoginTrail(true), 30);
+        }
+        const subject = indexing.nodes.find(n => q.toLowerCase().includes(n.name.toLowerCase())) || indexing.nodes[0];
+        const topF = topFiles(subject.id)[0] || 'index.ts';
+        const fileStr = subject.inferred ? subject.evidence?.[0] || topF : `${(subject.path || '').slice(1)}/${topF}`;
+        setMessages(v => [
+          ...v,
+          {
+            role: 'atlas',
+            text: `${subject.name} handles operations in ${nodeSubtext(subject)} across ${subject.files} files.`,
+            citations: [{ file: fileStr, start_line: 1, end_line: 12, node_id: subject.id }],
+          },
+        ]);
+        setThinking(false);
+      }, 400);
       return;
     }
+
     setThinking(true);
-    window.setTimeout(() => {
-      const redis = /redis|cache/i.test(text);
-      if (/login/i.test(text)) {
-        setLoginTrail(false);
-        window.setTimeout(() => setLoginTrail(true), 30);
-        setView('System');
-        setMode('Explore');
-        indexing.setDetail(false);
-        setPan({ x: 0, y: 0 });
-      }
-      const subject =
-        (redis ? indexing.nodes.find(n => n.id.includes('redis') || n.label.includes('CACHE')) : undefined) ||
-        indexing.nodes.find(n => text.toLowerCase().includes(n.name.toLowerCase())) ||
-        indexing.nodes.find(n => n.id.includes('auth') || n.id.includes('api')) ||
-        indexing.nodes[0];
-      const topF = topFiles(subject.id)[0] || 'index.ts';
-      const citePath = subject.inferred
-        ? subject.evidence?.[0] || topF
-        : subject.grouped
-          ? subject.memberFiles?.[0] || topF
-          : `${(subject.path || '').slice(1)}/${topF}`;
-      setMessages(v => [
-        ...v,
-        {
-          role: 'atlas',
-          text: subject.description || `${subject.name} handles requests in ${nodeSubtext(subject)} across ${subject.files} files.`,
-          citation: `${citePath}:12`,
-          nodeId: subject.id,
-        },
-      ]);
-      setThinking(false);
-    }, 600);
+    // Append an empty streaming atlas message slot
+    setMessages(v => [...v, { role: 'atlas', text: '', citations: [] }]);
+
+    await apiClient.streamRepoChat(indexing.activeRepoId, q, historySnapshot, {
+      onToken: token => {
+        setMessages(prev => {
+          const copy = [...prev];
+          const last = copy[copy.length - 1];
+          if (last && last.role === 'atlas') {
+            copy[copy.length - 1] = { ...last, text: last.text + token };
+          }
+          return copy;
+        });
+      },
+      onFlow: nodeIds => {
+        triggerFlowTrail(nodeIds);
+      },
+      onDone: payload => {
+        setMessages(prev => {
+          const copy = [...prev];
+          const last = copy[copy.length - 1];
+          if (last && last.role === 'atlas') {
+            copy[copy.length - 1] = {
+              role: 'atlas',
+              text: payload.text || last.text,
+              citations: payload.citations || [],
+              nodeIds: payload.node_ids || [],
+            };
+          }
+          return copy;
+        });
+        if (payload.node_ids && payload.node_ids.length >= 2) {
+          triggerFlowTrail(payload.node_ids);
+        }
+        setThinking(false);
+      },
+      onError: errMsg => {
+        setMessages(prev => {
+          const copy = [...prev];
+          const last = copy[copy.length - 1];
+          if (last && last.role === 'atlas') {
+            copy[copy.length - 1] = { ...last, text: last.text || errMsg };
+          }
+          return copy;
+        });
+        setThinking(false);
+      },
+    });
   }
 
   return {
@@ -184,6 +248,8 @@ export function useWorkspaceState() {
     hoverEdge, setHoverEdge,
     loginTrail, setLoginTrail,
     loginStep,
+    trailNodeIds,
+    trailEdgeIndices,
     notify,
     topFiles,
     openFilePreview,

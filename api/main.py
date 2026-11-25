@@ -4,11 +4,14 @@ from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from typing import Any, Dict, List, Optional
 from redis import Redis
 from rq import Queue
 from sqlalchemy.orm import Session
 
+from api.chat import retrieve_top_chunks, stream_repo_chat
 from api.db import get_db, init_db
 from api.embeddings import embed_texts, get_embedding_config
 from api.models import Repository, RepoComponent, RepoChunk, RepoEdge, RepoFile
@@ -62,6 +65,17 @@ app.add_middleware(
 
 class CreateRepoRequest(BaseModel):
     url: str
+
+
+class ChatMessageInput(BaseModel):
+    role: str
+    text: Optional[str] = None
+    content: Optional[str] = None
+
+
+class ChatRequest(BaseModel):
+    message: str
+    history: List[Dict[str, Any]] = []
 
 
 @app.post("/repos")
@@ -261,7 +275,7 @@ def search_repo_chunks(
             detail={"code": "embeddings_disabled", "message": "EMBEDDING_API_KEY is not configured."},
         )
 
-    query_vecs, detected_dim = embed_texts([q])
+    query_vecs, detected_dim = embed_texts([q], input_type="query")
     if not query_vecs:
         raise HTTPException(status_code=500, detail={"code": "embed_failed", "message": "Failed to embed query."})
 
@@ -295,3 +309,24 @@ def search_repo_chunks(
             for chunk, dist in rows
         ],
     }
+
+
+@app.post("/repos/{repo_id}/chat")
+async def chat_with_repo(repo_id: str, payload: ChatRequest, db: Session = Depends(get_db)):
+    repo = db.query(Repository).filter(Repository.id == repo_id).first()
+    if not repo:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Repository not found."})
+
+    components = db.query(RepoComponent).filter(RepoComponent.repo_id == repo_id).all()
+    edges = db.query(RepoEdge).filter(RepoEdge.repo_id == repo_id).all()
+    retrieved_chunks = retrieve_top_chunks(db, repo_id, payload.message, limit=8)
+
+    return StreamingResponse(
+        stream_repo_chat(repo, payload.message, payload.history, retrieved_chunks, components, edges),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

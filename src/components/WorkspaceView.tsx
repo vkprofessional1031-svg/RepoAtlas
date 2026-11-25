@@ -1,4 +1,5 @@
 import React, { useRef } from 'react';
+import { ChatCitation } from '../api/client';
 import { ChatPanel } from './ChatPanel';
 import { DetailDrawer } from './DetailDrawer';
 import { DatabaseDiagram, SequenceDiagram } from './Diagrams';
@@ -21,7 +22,7 @@ interface WorkspaceViewProps {
   affected: ReturnType<typeof useWorkspaceState>['nodes'];
   riskColor: (id: string) => string;
   positioned: ReturnType<typeof useWorkspaceState>['nodes'];
-  citeNode: (id: string) => void;
+  onSelectCitation: (citation: ChatCitation) => void;
   renderMap: (preview?: boolean) => React.ReactNode;
 }
 
@@ -35,7 +36,7 @@ export function WorkspaceView({
   affected,
   riskColor,
   positioned,
-  citeNode,
+  onSelectCitation,
   renderMap,
 }: WorkspaceViewProps) {
   const drag = useRef<{ x: number; y: number } | null>(null);
@@ -202,8 +203,8 @@ export function WorkspaceView({
             </div>
           )}
           {s.loginTrail && !impact && s.view === 'System' && (
-            <button className={`${glass} absolute left-5 top-36 z-10 min-h-11 max-w-[90%] rounded-xl px-3 text-left text-xs text-cyan-200 light:text-cyan-800`} onClick={() => s.setLoginTrail(false)} aria-label="Clear highlighted login flow">
-              Login flow · Frontend → API → Auth → Redis / PostgreSQL <span className="ml-2 text-[var(--atlas-body)]">×</span>
+            <button className={`${glass} absolute left-5 top-36 z-10 min-h-11 max-w-[90%] rounded-xl px-3 text-left text-xs text-cyan-200 light:text-cyan-800`} onClick={() => s.setLoginTrail(false)} aria-label="Clear highlighted flow">
+              Flow · {(s.trailNodeIds && s.trailNodeIds.length > 0 ? s.trailNodeIds.map(id => s.nodes.find(n => n.id === id)?.name || id).join(' → ') : 'Frontend → API → Auth → Redis / PostgreSQL')} <span className="ml-2 text-[var(--atlas-body)]">×</span>
             </button>
           )}
           {s.detail && active && (
@@ -233,7 +234,7 @@ export function WorkspaceView({
             input={s.input}
             setInput={s.setInput}
             ask={s.ask}
-            citeNode={citeNode}
+            onSelectCitation={onSelectCitation}
             setChatOpen={s.setChatOpen}
           />
         )}

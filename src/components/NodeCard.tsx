@@ -13,6 +13,7 @@ interface NodeCardProps {
   distances: Record<string, number>;
   riskColor: (id: string) => string;
   loginTrail: boolean;
+  trailNodeIds?: string[];
   hoverNode: string | null;
   setHoverNode: (id: string | null) => void;
   selected: string | null;
@@ -35,6 +36,7 @@ export function NodeCard({
   distances,
   riskColor,
   loginTrail,
+  trailNodeIds,
   hoverNode,
   setHoverNode,
   selected,
@@ -106,7 +108,8 @@ export function NodeCard({
         borderColor: pending && ['api', 'redis'].includes(n.id) ? '#22d3ee' : impact ? riskColor(n.id) : diff ? diffColor : undefined,
         borderStyle: diff === 'added' ? 'dashed' : undefined,
         boxShadow:
-          (pending && ['api', 'redis'].includes(n.id)) || (loginTrail && ['web', 'api', 'auth', 'redis', 'db'].includes(n.id))
+          (pending && ['api', 'redis'].includes(n.id)) ||
+          (loginTrail && (trailNodeIds && trailNodeIds.length > 0 ? trailNodeIds.includes(n.id) : ['web', 'api', 'auth', 'redis', 'db'].includes(n.id)))
             ? '0 0 28px #22d3ee55,inset 0 1px 0 #ffffff18'
             : undefined,
       }}
