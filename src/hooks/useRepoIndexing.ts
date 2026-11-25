@@ -179,6 +179,7 @@ export function useRepoIndexing(notify: (msg: string) => void, setScreen: (s: st
                 label: e.label || 'imports',
                 sourceFile: e.sourceFile || `${laidOutNodes[nodeIndexById[e.source]].path || ''}/index`,
                 targetFile: e.targetFile || `${laidOutNodes[nodeIndexById[e.target]].path || ''}/index`,
+                evidence: e.evidence || [],
               }));
 
             setNodes(laidOutNodes);

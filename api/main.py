@@ -169,6 +169,7 @@ def get_repo_graph(repo_id: str, db: Session = Depends(get_db)):
             "symbols": e.symbols or [],
             "sourceFile": e.source_file or "",
             "targetFile": e.target_file or "",
+            "evidence": e.evidence or [],
         }
         for e in edges
     ]
@@ -182,6 +183,7 @@ def get_repo_graph(repo_id: str, db: Session = Depends(get_db)):
         "files": repo.files_count,
         "functions": repo.functions_count,
         "embeddingStatus": repo.embedding_status,
+        "embeddingDimension": repo.embedding_dimension,
         "techStack": repo.tech_stack or ["TypeScript", "Python"],
         "nodes": nodes_out,
         "edges": edges_out,
@@ -259,7 +261,7 @@ def search_repo_chunks(
             detail={"code": "embeddings_disabled", "message": "EMBEDDING_API_KEY is not configured."},
         )
 
-    query_vecs = embed_texts([q])
+    query_vecs, detected_dim = embed_texts([q])
     if not query_vecs:
         raise HTTPException(status_code=500, detail={"code": "embed_failed", "message": "Failed to embed query."})
 
@@ -278,7 +280,7 @@ def search_repo_chunks(
         "query": q,
         "provider": cfg["provider"],
         "model": cfg["model"],
-        "dimension": cfg["dimension"],
+        "dimension": detected_dim,
         "results": [
             {
                 "symbol_name": chunk.symbol_name,

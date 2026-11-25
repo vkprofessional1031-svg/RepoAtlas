@@ -161,11 +161,22 @@ export function GraphCanvas({
             {nodes[edges[edgeDetail].fromIndex]?.name} → {nodes[edges[edgeDetail].toIndex]?.name}
           </p>
           <p className="mt-3 text-sm text-[var(--atlas-muted)]">Payload: {edges[edgeDetail].label}</p>
-          <p className="mt-2 break-all font-mono text-xs leading-6 text-[var(--atlas-muted)]">
-            {edges[edgeDetail].sourceFile}
-            <br />
-            calls {edges[edgeDetail].targetFile}
-          </p>
+          {edges[edgeDetail].evidence && edges[edgeDetail].evidence!.length > 0 ? (
+            <div className="mt-2 max-h-36 space-y-1.5 overflow-y-auto font-mono text-xs leading-5 text-[var(--atlas-muted)]">
+              {edges[edgeDetail].evidence!.slice(0, 4).map((ev, idx) => (
+                <p key={idx} className="break-all">
+                  <span className="text-violet-200 light:text-violet-800">{ev.symbol}</span>: {ev.source_file}:{ev.source_line}
+                  <br />→ {ev.target_file}:{ev.target_line}
+                </p>
+              ))}
+            </div>
+          ) : (
+            <p className="mt-2 break-all font-mono text-xs leading-6 text-[var(--atlas-muted)]">
+              {edges[edgeDetail].sourceFile}
+              <br />
+              calls {edges[edgeDetail].targetFile}
+            </p>
+          )}
         </div>
       )}
     </div>

@@ -2,7 +2,7 @@ import os
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 CONTAINER_DIRS = {"apps", "services", "packages", "libs", "modules", "workers", "crates", "cmd"}
 
@@ -110,17 +110,12 @@ def _humanize_slug(slug: str) -> str:
 
 
 def _group_flat_package_files(pkg_name: str, files: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
-    """
-    When a single package directory has many loose top-level files alongside few subdirectories,
-    cluster loose files by general module stems and mutual imports.
-    """
     buckets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     loose_files: List[Dict[str, Any]] = []
 
     for f in files:
         parts = Path(f["path"]).parts
         if len(parts) > 2:
-            # Real subdirectory on disk, e.g. pkg/middleware
             buckets[f"{parts[0]}/{parts[1]}"].append(f)
         else:
             loose_files.append(f)
@@ -130,7 +125,6 @@ def _group_flat_package_files(pkg_name: str, files: List[Dict[str, Any]]) -> Dic
             buckets[pkg_name].extend(loose_files)
         return dict(buckets)
 
-    # Cluster loose files by stem affinity
     for f in loose_files:
         stem = Path(f["path"]).stem.lstrip("_").lower()
         if any(k in stem for k in ("route", "routing", "router", "endpoint", "url")):
@@ -264,10 +258,6 @@ def _trim_component_groups(groups: Dict[str, List[Dict[str, Any]]]) -> Dict[str,
 
 
 def _derive_virtual_group_name(files: List[Dict[str, Any]]) -> str:
-    """
-    Derive the display name of a virtual file group directly from its member file stems.
-    No hardcoded strings.
-    """
     stems: List[str] = []
     sorted_files = sorted(files, key=lambda x: (x.get("functions_count", 0), x.get("size", 0)), reverse=True)
     for f in sorted_files:
@@ -286,10 +276,6 @@ def _derive_virtual_group_name(files: List[Dict[str, Any]]) -> str:
 
 
 def classify_component(group_key: str, files: List[Dict[str, Any]], is_grouped: bool) -> Tuple[str, str, str, str, str]:
-    """
-    Derive (node_type, display_name, label, icon, color) strictly from folder/file names,
-    detected imports, routes, and database models — with zero repo-specific hardcoded labels.
-    """
     clean_key = group_key.replace("__group__/", "")
     parts = [p for p in Path(clean_key).parts if p]
     lower_parts = [p.lower() for p in parts]
@@ -303,7 +289,6 @@ def classify_component(group_key: str, files: List[Dict[str, Any]], is_grouped: 
     langs = Counter(f.get("language", "TypeScript") for f in files)
     top_lang = langs.most_common(1)[0][0] if langs else "TypeScript"
 
-    # Determine role & node_type from structural signals
     is_ui = (
         first in ("frontend", "web", "client")
         or last in ("components", "pages", "routes", "hooks", "views", "styles", "nextjs", "expo")
@@ -323,7 +308,6 @@ def classify_component(group_key: str, files: List[Dict[str, Any]], is_grouped: 
         or last in ("lib", "utils", "common", "shared", "client", "config", "validators", "types", "ui", "datastructures_utils")
     ) and not is_api and not is_auth and not is_data
 
-    # Choose node_type, label, icon, color from detected role
     if is_api:
         node_type, label, icon, color = ("api", "API", "server", "#67e8f9")
     elif is_auth:
@@ -342,7 +326,6 @@ def classify_component(group_key: str, files: List[Dict[str, Any]], is_grouped: 
     else:
         node_type, label, icon, color = ("service", "SERVICE", "box", "#a5b4fc")
 
-    # Derive display name from member file names (if virtual group) or folder path + role
     if is_grouped:
         display_name = _derive_virtual_group_name(files)
         return (node_type, display_name, label, icon, color)
@@ -353,7 +336,6 @@ def classify_component(group_key: str, files: List[Dict[str, Any]], is_grouped: 
 
     base_title = _humanize_slug("/".join(meaningful_parts[-2:] if len(meaningful_parts) >= 2 else meaningful_parts))
 
-    # Append role suffix only when the folder name itself is generic (like 'app' or 'src')
     role_suffix_map = {
         "api": "API",
         "frontend": "Frontend",
@@ -384,18 +366,49 @@ def ensure_unique_node_names(nodes: List[Dict[str, Any]]) -> None:
                 n["name"] = f"{n['name']} ({n['topFiles'][0]})"
 
 
+def _find_symbol_line_in_file(file_obj: Dict[str, Any], symbol: str) -> Optional[int]:
+    """
+    Find the exact 1-based line number where `symbol` is defined in `file_obj`.
+    Checks AST `symbol_lines` first, then regex declaration search on `file_obj["content"]`.
+    """
+    if not symbol or symbol == "*":
+        return None
+    sym_lines = file_obj.get("symbol_lines") or {}
+    if symbol in sym_lines:
+        return sym_lines[symbol]
+
+    content = file_obj.get("content") or ""
+    if not content:
+        return None
+
+    esc = re.escape(symbol)
+    patterns = [
+        rf"^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|const|let|var|class|type|interface|enum)\s+{esc}\b",
+        rf"^\s*(?:async\s+)?(?:function|const|let|var|class|type|interface|enum|def|model)\s+{esc}\b",
+        rf"^\s*{esc}\s*(?::[^=]+)?=\s*",
+        rf"\b{esc}\b",
+    ]
+    lines = content.splitlines()
+    for pat in patterns[:3]:
+        regex = re.compile(pat)
+        for idx, line in enumerate(lines, start=1):
+            if regex.search(line):
+                return idx
+    return None
+
+
 def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]]) -> Dict[str, Any]:
     groups = determine_component_groups(parsed_files)
 
     file_to_node: Dict[str, str] = {}
+    file_by_path: Dict[str, Dict[str, Any]] = {f["path"]: f for f in parsed_files}
     nodes: List[Dict[str, Any]] = []
     node_by_id: Dict[str, Dict[str, Any]] = {}
+    node_files_map: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
 
     for idx, (group_key, files) in enumerate(sorted(groups.items(), key=lambda kv: kv[0])):
         clean_rel_path = group_key.replace("__group__/", "").lstrip("/")
         disk_dir = repo_dir / clean_rel_path
-        # Verify whether this group path actually exists as a directory on disk
-        # and all member files reside directly or recursively inside that directory without virtual splitting
         is_virtual_group = (
             group_key.startswith("__group__/")
             or not disk_dir.exists()
@@ -456,20 +469,58 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
         }
         nodes.append(node_obj)
         node_by_id[node_id] = node_obj
+        node_files_map[node_id] = files
         for f in files:
             file_to_node[f["path"]] = node_id
 
     ensure_unique_node_names(nodes)
+
+    # Identify the canonical DB client file (e.g. lib/db.ts, packages/db/src/client.ts, backend/app/core/db.py)
+    # and canonical DB schema file (e.g. prisma/schema.prisma, backend/app/models.py)
+    db_client_target: Optional[Tuple[str, int, str]] = None  # (file_path, line, symbol)
+    db_schema_target: Optional[Tuple[str, int, str]] = None  # (file_path, line, symbol)
+
+    for f in parsed_files:
+        fpath = f["path"]
+        stem_low = Path(fpath).stem.lower()
+        sym_lines = f.get("symbol_lines") or {}
+        if fpath.endswith(".prisma") and f.get("db_models"):
+            first_model = f["db_models"][0]
+            db_schema_target = (fpath, first_model.get("line", 1), first_model["class_name"])
+        elif f.get("db_models") and not db_schema_target:
+            first_model = f["db_models"][0]
+            db_schema_target = (fpath, first_model.get("line", 1), first_model["class_name"])
+
+        if stem_low in ("db", "prisma", "database", "client") and any(
+            k in sym_lines for k in ("db", "prisma", "engine", "SessionLocal", "get_db", "pool")
+        ):
+            for sym_k in ("db", "prisma", "engine", "get_db", "SessionLocal", "pool"):
+                if sym_k in sym_lines:
+                    db_client_target = (fpath, sym_lines[sym_k], sym_k)
+                    break
 
     # Detect inferred infrastructure nodes (PostgreSQL, Redis, Task Queue)
     postgres_evidence: List[str] = []
     redis_evidence: List[str] = []
     queue_evidence: List[str] = []
 
+    # Put db_client_target and db_schema_target first in postgres_evidence so evidence is prioritized by actual DB code
+    if db_client_target:
+        postgres_evidence.append(db_client_target[0])
+    if db_schema_target:
+        postgres_evidence.append(db_schema_target[0])
+
     for f in parsed_files:
         fpath = f["path"]
         fname_lower = Path(fpath).name.lower()
         content_lower = (f.get("content") or "")[:12000].lower()
+
+        if f.get("has_db_client_import") or f.get("db_models"):
+            postgres_evidence.append(fpath)
+        if "Redis" in f.get("db_usage", []):
+            redis_evidence.append(fpath)
+        if f.get("queue_usage"):
+            queue_evidence.append(fpath)
 
         if fname_lower in ("docker-compose.yml", "docker-compose.yaml", "pyproject.toml", "package.json", "schema.prisma", ".env.example"):
             if any(k in content_lower for k in ("postgres", "postgresql", "psycopg", "pgvector", "sqlmodel", "sqlalchemy", "drizzle-orm", "@prisma/client")):
@@ -478,13 +529,6 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
                 redis_evidence.append(fpath)
             if any(k in content_lower for k in ("celery", "bullmq", "inngest", "rabbitmq", "dramatiq")):
                 queue_evidence.append(fpath)
-
-        if f.get("has_db_client_import") or f.get("db_models"):
-            postgres_evidence.append(fpath)
-        if "Redis" in f.get("db_usage", []):
-            redis_evidence.append(fpath)
-        if f.get("queue_usage"):
-            queue_evidence.append(fpath)
 
     postgres_evidence = list(dict.fromkeys(postgres_evidence))
     redis_evidence = list(dict.fromkeys(redis_evidence))
@@ -584,7 +628,11 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
                     if n.get("path") and n["path"].lstrip("/") == parent_dir:
                         workspace_pkg_to_node[pkg_name] = n["id"]
 
+    # Map (lang_family, module_candidate) -> exact file path (and component node_id)
+    module_to_file: Dict[Tuple[str, str], str] = {}
     module_index: Dict[Tuple[str, str], str] = {}
+
+    # Sort so non-index files register their stem, and index/__init__ files register the parent directory path
     for f in parsed_files:
         fpath = f["path"]
         nid = file_to_node.get(fpath)
@@ -597,17 +645,94 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
         dotted = no_ext.replace("/", ".")
         module_index[(lang_family, no_ext)] = nid
         module_index[(lang_family, dotted)] = nid
+        module_to_file[(lang_family, no_ext)] = fpath
+        module_to_file[(lang_family, dotted)] = fpath
+
+        if stem in ("index", "__init__"):
+            parent_slash = str(p.parent).replace("\\", "/")
+            parent_dotted = parent_slash.replace("/", ".")
+            module_index.setdefault((lang_family, parent_slash), nid)
+            module_index.setdefault((lang_family, parent_dotted), nid)
+            module_to_file.setdefault((lang_family, parent_slash), fpath)
+            module_to_file.setdefault((lang_family, parent_dotted), fpath)
+
         parts = no_ext.split("/")
         for i in range(len(parts)):
             sub_dotted = ".".join(parts[i:])
             sub_slash = "/".join(parts[i:])
             module_index.setdefault((lang_family, sub_dotted), nid)
             module_index.setdefault((lang_family, sub_slash), nid)
+            module_to_file.setdefault((lang_family, sub_dotted), fpath)
+            module_to_file.setdefault((lang_family, sub_slash), fpath)
         if stem not in ("__init__", "index", "main", "utils", "config"):
             module_index.setdefault((lang_family, stem), nid)
+            module_to_file.setdefault((lang_family, stem), fpath)
+
+    def resolve_exact_target_file_and_line(
+        target_nid: str,
+        lang_family: str,
+        candidates: List[str],
+        symbol: str,
+    ) -> Tuple[str, int]:
+        """
+        Given a target component, module path candidates, and imported symbol,
+        find the exact file in target_nid that defines `symbol` and the exact 1-based line number.
+        """
+        comp_files = node_files_map.get(target_nid, [])
+        matched_file_path: Optional[str] = None
+
+        for cand in candidates:
+            if (lang_family, cand) in module_to_file:
+                cand_fpath = module_to_file[(lang_family, cand)]
+                if file_to_node.get(cand_fpath) == target_nid:
+                    matched_file_path = cand_fpath
+                    break
+            cand_slash = cand.replace(".", "/")
+            for cf in comp_files:
+                no_ext = str(Path(cf["path"]).with_suffix("")).replace("\\", "/")
+                if no_ext == cand_slash or no_ext.endswith("/" + cand_slash) or no_ext == f"{cand_slash}/index" or no_ext == f"{cand_slash}/__init__":
+                    matched_file_path = cf["path"]
+                    break
+            if matched_file_path:
+                break
+
+        # 1. If we matched a specific file by import path, check if `symbol` is defined there
+        if matched_file_path and matched_file_path in file_by_path:
+            f_obj = file_by_path[matched_file_path]
+            line = _find_symbol_line_in_file(f_obj, symbol)
+            # If the matched file is an index/__init__ barrel that re-exports from another file in the same component,
+            # check if another file in the component defines the symbol directly
+            if Path(matched_file_path).stem in ("index", "__init__"):
+                for cf in comp_files:
+                    if cf["path"] == matched_file_path:
+                        continue
+                    if symbol in (cf.get("symbol_lines") or {}):
+                        return cf["path"], cf["symbol_lines"][symbol]
+            if line is not None:
+                return matched_file_path, line
+
+        # 2. Search all files in the target component for `symbol` in `symbol_lines`
+        for cf in comp_files:
+            sym_lines = cf.get("symbol_lines") or {}
+            if symbol in sym_lines:
+                return cf["path"], sym_lines[symbol]
+
+        # 3. Search all files in the target component by declaration regex
+        for cf in comp_files:
+            line = _find_symbol_line_in_file(cf, symbol)
+            if line is not None:
+                return cf["path"], line
+
+        # 4. Fallback to the matched file path at line 1, or first file in component
+        if matched_file_path:
+            return matched_file_path, 1
+        if comp_files:
+            return comp_files[0]["path"], 1
+        return "index", 1
 
     edge_symbols: Dict[Tuple[str, str], Counter] = defaultdict(Counter)
-    edge_files: Dict[Tuple[str, str], Tuple[str, str]] = {}
+    edge_evidence: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+    seen_evidence_keys: Dict[Tuple[str, str], Set[Tuple[str, int, str, str]]] = defaultdict(set)
 
     for f in parsed_files:
         src_nid = file_to_node.get(f["path"])
@@ -618,14 +743,18 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
         for imp in f.get("imports", []):
             mod = imp.get("module", "").strip()
             syms = [s for s in imp.get("symbols", []) if s and s != "*"]
+            imp_line = imp.get("line", 1)
             if not mod:
                 continue
 
             target_nid = None
+            pkg_subpath = ""
 
             for pkg_name, pkg_nid in workspace_pkg_to_node.items():
                 if mod == pkg_name or mod.startswith(pkg_name + "/"):
                     target_nid = pkg_nid
+                    if mod.startswith(pkg_name + "/"):
+                        pkg_subpath = mod[len(pkg_name) + 1 :]
                     break
 
             if not target_nid and lang_family == "ts":
@@ -636,7 +765,14 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
                 ):
                     continue
 
-            if not target_nid:
+            candidates: List[str] = []
+            if target_nid:
+                tgt_path = (node_by_id[target_nid].get("path") or "").lstrip("/")
+                if pkg_subpath:
+                    candidates.extend([f"{tgt_path}/src/{pkg_subpath}", f"{tgt_path}/{pkg_subpath}", pkg_subpath])
+                else:
+                    candidates.extend([f"{tgt_path}/src/index", f"{tgt_path}/index"])
+            else:
                 clean_mod = mod
                 if clean_mod.startswith("@/") or clean_mod.startswith("~/"):
                     top_parts = Path(f["path"]).parts[:2]
@@ -658,7 +794,8 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
                     else:
                         clean_mod = os.path.normpath(os.path.join(f_dir, clean_mod)).replace("\\", "/")
 
-                for candidate in (clean_mod, clean_mod.lstrip("."), mod.lstrip(".")):
+                candidates = [clean_mod, clean_mod.lstrip("."), mod.lstrip(".")]
+                for candidate in candidates:
                     if (lang_family, candidate) in module_index:
                         target_nid = module_index[(lang_family, candidate)]
                         break
@@ -678,37 +815,98 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
 
             if target_nid and target_nid != src_nid:
                 pair = (src_nid, target_nid)
-                for sym in syms or [mod.split(".")[-1].split("/")[-1]]:
+                effective_syms = syms or [mod.split(".")[-1].split("/")[-1]]
+                for sym in effective_syms:
                     if len(sym) > 1:
                         edge_symbols[pair][sym] += 1
-                if pair not in edge_files:
-                    tgt_node = node_by_id[target_nid]
-                    target_top = tgt_node["topFiles"][0] if tgt_node.get("topFiles") else "index"
-                    tgt_base = (tgt_node.get("path") or "").lstrip("/")
-                    tgt_file = tgt_node["memberFiles"][0] if tgt_node.get("grouped") and tgt_node.get("memberFiles") else f"{tgt_base}/{target_top}".strip("/")
-                    edge_files[pair] = (f["path"], tgt_file)
+                    tgt_file, tgt_line = resolve_exact_target_file_and_line(target_nid, lang_family, candidates, sym)
+                    ev_key = (f["path"], imp_line, tgt_file, sym)
+                    if ev_key not in seen_evidence_keys[pair]:
+                        seen_evidence_keys[pair].add(ev_key)
+                        edge_evidence[pair].append({
+                            "source_file": f["path"],
+                            "source_line": imp_line,
+                            "target_file": tgt_file,
+                            "target_line": tgt_line,
+                            "symbol": sym,
+                        })
 
-        # Strict DB edge rule: ONLY create an edge to inferred database node if this file has a non-type-only DB client/ORM import (or is the DB schema itself)
+        # Strict DB edge rule: resolve target to exact DB client file (e.g. lib/db.ts) or schema file (e.g. prisma/schema.prisma)
         if db_node_id and src_nid != db_node_id:
             if f.get("has_db_client_import"):
                 pair = (src_nid, db_node_id)
-                for m in f.get("db_models", []):
-                    edge_symbols[pair][m["class_name"]] += 2
-                if not edge_symbols[pair]:
-                    edge_symbols[pair]["db"] += 1
-                edge_files.setdefault(pair, (f["path"], postgres_evidence[0] if postgres_evidence else f["path"]))
+                details = f.get("db_import_details") or []
+                is_schema_file = f["path"].endswith((".prisma", ".sql")) or bool(f.get("db_models"))
+
+                if is_schema_file and db_schema_target:
+                    for m in f.get("db_models", []):
+                        sym = m["class_name"]
+                        mline = m.get("line", 1)
+                        edge_symbols[pair][sym] += 2
+                        tgt_f, tgt_l, _ = db_client_target if (db_client_target and db_client_target[0] != f["path"]) else (f["path"], mline, sym)
+                        # Schema file points to prisma/schema.prisma model line (or db client)
+                        if f["path"].endswith(".prisma"):
+                            tgt_f, tgt_l = f["path"], mline
+                        ev_key = (f["path"], mline, tgt_f, sym)
+                        if ev_key not in seen_evidence_keys[pair]:
+                            seen_evidence_keys[pair].add(ev_key)
+                            edge_evidence[pair].append({
+                                "source_file": f["path"],
+                                "source_line": mline,
+                                "target_file": tgt_f,
+                                "target_line": tgt_l,
+                                "symbol": sym,
+                            })
+                else:
+                    for det in details or [{"line": 1, "symbol": "db"}]:
+                        sym = det["symbol"]
+                        s_line = det["line"]
+                        edge_symbols[pair][sym] += 1
+                        # If source file IS the db client file itself (e.g. lib/db.ts importing PrismaClient), point target to schema.prisma if present, else lib/db.ts definition line
+                        if db_client_target and f["path"] == db_client_target[0] and db_schema_target:
+                            tgt_f, tgt_l, _ = db_schema_target
+                        elif db_client_target:
+                            tgt_f, tgt_l, _ = db_client_target
+                        elif db_schema_target:
+                            tgt_f, tgt_l, _ = db_schema_target
+                        else:
+                            tgt_f, tgt_l = f["path"], s_line
+                        ev_key = (f["path"], s_line, tgt_f, sym)
+                        if ev_key not in seen_evidence_keys[pair]:
+                            seen_evidence_keys[pair].add(ev_key)
+                            edge_evidence[pair].append({
+                                "source_file": f["path"],
+                                "source_line": s_line,
+                                "target_file": tgt_f,
+                                "target_line": tgt_l,
+                                "symbol": sym,
+                            })
 
         if redis_node_id and src_nid != redis_node_id:
             if "Redis" in f.get("db_usage", []):
                 pair = (src_nid, redis_node_id)
                 edge_symbols[pair]["redis"] += 1
-                edge_files.setdefault(pair, (f["path"], redis_evidence[0] if redis_evidence else f["path"]))
+                tgt_f = redis_evidence[0] if redis_evidence else f["path"]
+                edge_evidence[pair].append({
+                    "source_file": f["path"],
+                    "source_line": 1,
+                    "target_file": tgt_f,
+                    "target_line": 1,
+                    "symbol": "redis",
+                })
 
         if queue_node_id and src_nid != queue_node_id:
             if f.get("queue_usage"):
                 pair = (src_nid, queue_node_id)
                 edge_symbols[pair]["enqueue"] += 1
-                edge_files.setdefault(pair, (f["path"], queue_evidence[0] if queue_evidence else f["path"]))
+                tgt_f = queue_evidence[0] if queue_evidence else f["path"]
+                edge_evidence[pair].append({
+                    "source_file": f["path"],
+                    "source_line": 1,
+                    "target_file": tgt_f,
+                    "target_line": 1,
+                    "symbol": "enqueue",
+                })
 
     fe_nodes = [n for n in nodes if n["type"] == "frontend"]
     sdk_nodes = [n for n in nodes if n["type"] == "library" and "client" in (n.get("path") or "").lower()]
@@ -720,10 +918,15 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
                 pair = (sdk["id"], api["id"])
                 if pair not in edge_symbols:
                     edge_symbols[pair]["REST /api/v1"] += 3
-                    edge_files[pair] = (
-                        f"{(sdk.get('path') or '').lstrip('/')}/{sdk['topFiles'][0]}",
-                        f"{(api.get('path') or '').lstrip('/')}/{api['topFiles'][0]}",
-                    )
+                    src_f = f"{(sdk.get('path') or '').lstrip('/')}/{sdk['topFiles'][0]}"
+                    tgt_f = f"{(api.get('path') or '').lstrip('/')}/{api['topFiles'][0]}"
+                    edge_evidence[pair].append({
+                        "source_file": src_f,
+                        "source_line": 1,
+                        "target_file": tgt_f,
+                        "target_line": 1,
+                        "symbol": "REST /api/v1",
+                    })
 
     edges: List[Dict[str, Any]] = []
     for (src, tgt), sym_counter in edge_symbols.items():
@@ -731,9 +934,16 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
         label = ", ".join(top_syms) if top_syms else "imports"
         if len(label) > 20:
             label = top_syms[0][:19]
-        src_base = (node_by_id[src].get("path") or "grouped").lstrip("/")
-        tgt_base = (node_by_id[tgt].get("path") or "grouped").lstrip("/")
-        src_file, tgt_file = edge_files.get((src, tgt), (f"{src_base}/index", f"{tgt_base}/index"))
+
+        ev_list = edge_evidence.get((src, tgt), [])
+        # Sort evidence so the most frequent symbol's evidence appears first
+        top_sym_set = set(top_syms)
+        ev_sorted = sorted(ev_list, key=lambda item: (0 if item["symbol"] in top_sym_set else 1, item["source_file"], item["source_line"]))
+        primary_ev = ev_sorted[0] if ev_sorted else None
+
+        src_file = f"{primary_ev['source_file']}:{primary_ev['source_line']}" if primary_ev else "index:1"
+        tgt_file = f"{primary_ev['target_file']}:{primary_ev['target_line']}" if primary_ev else "index:1"
+
         edges.append({
             "source": src,
             "target": tgt,
@@ -741,6 +951,7 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
             "symbols": [s for s, _ in sym_counter.most_common(6)],
             "sourceFile": src_file,
             "targetFile": tgt_file,
+            "evidence": ev_sorted[:15],
         })
 
     db_tables: List[Dict[str, Any]] = []

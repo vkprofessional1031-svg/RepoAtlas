@@ -54,6 +54,14 @@ export interface ApiGraphNode {
   description: string;
 }
 
+export interface EdgeEvidenceItem {
+  source_file: string;
+  source_line: number;
+  target_file: string;
+  target_line: number;
+  symbol: string;
+}
+
 export interface ApiGraphEdge {
   source: string;
   target: string;
@@ -61,6 +69,7 @@ export interface ApiGraphEdge {
   symbols: string[];
   sourceFile: string;
   targetFile: string;
+  evidence?: EdgeEvidenceItem[];
 }
 
 export interface RepoGraphResponse {

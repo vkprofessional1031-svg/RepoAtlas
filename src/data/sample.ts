@@ -1,4 +1,4 @@
-import { FileTreeEntry, KeyFileItem } from '../api/client';
+import { EdgeEvidenceItem, FileTreeEntry, KeyFileItem } from '../api/client';
 import type { IconName } from '../components/Icon';
 
 export interface GraphNode {
@@ -30,6 +30,7 @@ export interface GraphEdge {
   label: string;
   sourceFile: string;
   targetFile: string;
+  evidence?: EdgeEvidenceItem[];
 }
 
 export type Message = { role: 'user'; text: string } | { role: 'atlas'; text: string; citation: string; nodeId: string };

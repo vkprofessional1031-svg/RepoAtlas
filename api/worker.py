@@ -299,6 +299,7 @@ def process_repository_job(repo_id: str):
                 symbols=edge.get("symbols", []),
                 source_file=edge.get("sourceFile", ""),
                 target_file=edge.get("targetFile", ""),
+                evidence=edge.get("evidence", []),
             )
             db.add(db_edge)
 
@@ -321,15 +322,30 @@ def process_repository_job(repo_id: str):
                 f"# {c['file_path']}:{c['start_line']}-{c['end_line']} ({c['component_id']})\n{c['content']}"
                 for c in code_chunks
             ]
-            chunk_vectors = embed_texts(chunk_texts)
-            repo.embedding_status = "done"
+            try:
+                chunk_vectors, detected_dim = embed_texts(chunk_texts)
+                repo.embedding_status = "done" if chunk_vectors else "skipped"
+                repo.embedding_dimension = detected_dim if chunk_vectors else None
+            except Exception as emb_err:
+                chunk_vectors = None
+                repo.embedding_status = "skipped"
+                _update_repo_status(
+                    db,
+                    repo,
+                    "skipped",
+                    90,
+                    f"Embedding skipped ({str(emb_err)[:100]})",
+                    files_count=len(parsed_files),
+                    functions_count=running_functions,
+                    embedding_status="skipped",
+                )
         else:
             _update_repo_status(
                 db,
                 repo,
                 "skipped",
                 90,
-                "Embedding skipped (no EMBEDDING_API_KEY configured)",
+                "Embedding skipped (no embedding provider configured)",
                 files_count=len(parsed_files),
                 functions_count=running_functions,
                 embedding_status="skipped",

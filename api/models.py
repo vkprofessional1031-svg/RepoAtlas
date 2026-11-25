@@ -3,9 +3,6 @@ from datetime import datetime, timezone
 from sqlalchemy import Column, String, Integer, Boolean, Text, DateTime, ForeignKey, JSON
 from pgvector.sqlalchemy import Vector
 from api.db import Base
-from api.embeddings import get_embedding_dimension
-
-EMBEDDING_DIM = get_embedding_dimension()
 
 
 class Repository(Base):
@@ -17,6 +14,7 @@ class Repository(Base):
     branch = Column(String(128), default="main")
     stage = Column(String(32), default="cloning")  # cloning|parsing|graphing|embedding|skipped|done|error
     embedding_status = Column(String(32), default="pending")  # pending|running|done|skipped
+    embedding_dimension = Column(Integer, nullable=True)
     progress = Column(Integer, default=0)
     files_count = Column(Integer, default=0)
     functions_count = Column(Integer, default=0)
@@ -70,7 +68,8 @@ class RepoChunk(Base):
     start_line = Column(Integer, nullable=False)
     end_line = Column(Integer, nullable=False)
     content = Column(Text, nullable=False)
-    embedding = Column(Vector(EMBEDDING_DIM), nullable=True)
+    # Unconstrained pgvector column so any dynamically detected dimension (768, 1024, 1536, 3072) is stored directly
+    embedding = Column(Vector(), nullable=True)
 
 
 class RepoEdge(Base):
@@ -84,6 +83,7 @@ class RepoEdge(Base):
     symbols = Column(JSON, default=list)
     source_file = Column(String(512), default="")
     target_file = Column(String(512), default="")
+    evidence = Column(JSON, default=list)  # [{source_file, source_line, target_file, target_line, symbol}]
 
 
 class RepoFile(Base):
