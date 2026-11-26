@@ -67,7 +67,7 @@ export interface ChatCitation {
   file: string;
   start_line: number;
   end_line: number;
-  node_id: string;
+  node_id: string | null;
 }
 
 export interface ApiGraphEdge {
@@ -228,6 +228,7 @@ export const apiClient = {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      let gotDone = false;
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -244,12 +245,16 @@ export const apiClient = {
             } else if (evt.type === 'flow' && Array.isArray(evt.node_ids)) {
               callbacks.onFlow(evt.node_ids);
             } else if (evt.type === 'done') {
+              gotDone = true;
               callbacks.onDone(evt);
             }
           } catch {
             // ignore partial JSON
           }
         }
+      }
+      if (!gotDone) {
+        callbacks.onError('The answer stopped before it finished. Check that the API and Ollama are running, then try again.');
       }
     } catch (err) {
       callbacks.onError(err instanceof Error ? err.message : 'Failed to stream response');

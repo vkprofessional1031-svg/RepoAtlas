@@ -88,6 +88,16 @@ def create_repo(payload: CreateRepoRequest, db: Session = Depends(get_db)):
             detail={"code": "invalid_url", "message": str(e)},
         )
 
+    existing = (
+        db.query(Repository)
+        .filter(Repository.url == canonical_url)
+        .order_by(Repository.created_at.desc())
+        .first()
+    )
+    if existing is not None and existing.stage not in ("done", "error"):
+        # Already indexing this repo: reuse the running job instead of starting a duplicate.
+        return {"repo_id": existing.id, "name": existing.name, "url": existing.url}
+
     repo = Repository(
         url=canonical_url,
         name=repo_name,
@@ -319,7 +329,7 @@ async def chat_with_repo(repo_id: str, payload: ChatRequest, db: Session = Depen
 
     components = db.query(RepoComponent).filter(RepoComponent.repo_id == repo_id).all()
     edges = db.query(RepoEdge).filter(RepoEdge.repo_id == repo_id).all()
-    retrieved_chunks = retrieve_top_chunks(db, repo_id, payload.message, limit=8)
+    retrieved_chunks = retrieve_top_chunks(db, repo_id, payload.message, limit=12, edges=edges)
 
     return StreamingResponse(
         stream_repo_chat(repo, payload.message, payload.history, retrieved_chunks, components, edges),

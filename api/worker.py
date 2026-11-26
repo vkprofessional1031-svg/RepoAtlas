@@ -257,7 +257,15 @@ def process_repository_job(repo_id: str):
 
         graph = build_architecture_graph(repo_path, parsed_files)
         tech_stack = detect_tech_stack(repo_path, parsed_files)
-        code_chunks = graph.get("chunks", [])
+        # Dedupe chunks by exact span so the same code is never embedded twice
+        _seen_spans = set()
+        code_chunks = []
+        for _ch in graph.get("chunks", []):
+            _key = (_ch["file_path"], _ch["start_line"], _ch["end_line"], _ch.get("chunk_type"))
+            if _key in _seen_spans:
+                continue
+            _seen_spans.add(_key)
+            code_chunks.append(_ch)
 
         # Clear previous components/chunks/edges/files for this repo if re-run
         db.query(RepoChunk).filter(RepoChunk.repo_id == repo.id).delete()

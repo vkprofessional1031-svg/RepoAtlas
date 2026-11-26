@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from collections import deque
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple
@@ -18,7 +19,117 @@ def is_flow_question(message: str) -> bool:
     return bool(FLOW_KEYWORDS.search(message))
 
 
-def retrieve_top_chunks(db: Session, repo_id: str, query: str, limit: int = 8) -> List[Tuple[RepoChunk, float]]:
+logger = logging.getLogger("repoatlas.chat")
+
+SUMMARY_PENALTY = 0.06
+MAX_CHUNKS_PER_FILE = 3
+
+
+def _contains(outer: RepoChunk, inner: RepoChunk) -> bool:
+    return (
+        outer.file_path == inner.file_path
+        and outer.start_line <= inner.start_line
+        and inner.end_line <= outer.end_line
+    )
+
+
+def _rerank(query: str, rows: List[Tuple[RepoChunk, float]]) -> List[Tuple[RepoChunk, float]]:
+    """rows hold (chunk, similarity). Adds small keyword bonuses and penalizes file summaries."""
+    q_terms = {w.lower() for w in re.findall(r"[a-zA-Z0-9_]{3,}", query)}
+    out: List[Tuple[RepoChunk, float]] = []
+    for chunk, sim in rows:
+        path_low = chunk.file_path.lower()
+        sym_low = (chunk.symbol_name or "").lower()
+        bonus = 0.0
+        for term in q_terms:
+            if term in path_low or term in sym_low:
+                bonus += 0.03
+        span = chunk.end_line - chunk.start_line + 1
+        if chunk.chunk_type == "file_summary":
+            bonus -= SUMMARY_PENALTY
+        elif span >= 8 and sym_low != "metadata":
+            bonus += 0.015
+        out.append((chunk, round(sim + bonus, 4)))
+    out.sort(key=lambda x: x[1], reverse=True)
+    return out
+
+
+def select_diverse(ranked: List[Tuple[RepoChunk, float]], limit: int) -> List[Tuple[RepoChunk, float]]:
+    """Pick top chunks with at most MAX_CHUNKS_PER_FILE per file, skipping exact duplicates
+    and chunks fully contained in an already-selected chunk of the same file."""
+    selected: List[Tuple[RepoChunk, float]] = []
+    per_file: Dict[str, int] = {}
+    seen_spans: Set[Tuple[str, int, int]] = set()
+    for chunk, score in ranked:
+        key = (chunk.file_path, chunk.start_line, chunk.end_line)
+        if key in seen_spans:
+            continue
+        if per_file.get(chunk.file_path, 0) >= MAX_CHUNKS_PER_FILE:
+            continue
+        if any(_contains(sel, chunk) for sel, _ in selected):
+            continue
+        seen_spans.add(key)
+        per_file[chunk.file_path] = per_file.get(chunk.file_path, 0) + 1
+        selected.append((chunk, score))
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def add_edge_definition_chunks(
+    db: Session,
+    repo_id: str,
+    selected: List[Tuple[RepoChunk, float]],
+    edges: List[RepoEdge],
+    max_extra: int = 4,
+) -> List[Tuple[RepoChunk, float]]:
+    """For edges between components already present in `selected`, include the chunk that
+    defines each imported symbol (target_file:target_line) if it is not already selected."""
+    comp_ids = {ch.component_id for ch, _ in selected}
+    wanted: List[Tuple[str, int]] = []
+    for e in edges:
+        if e.source in comp_ids and e.target in comp_ids:
+            for ev in e.evidence or []:
+                tf, tl = ev.get("target_file"), ev.get("target_line")
+                if ev.get("external") or not tf or not tl:
+                    continue
+                if (tf, tl) not in wanted:
+                    wanted.append((tf, tl))
+    if not wanted:
+        return selected
+    result = list(selected)
+    min_score = min((s for _, s in selected), default=0.5)
+    added = 0
+    for tf, tl in wanted:
+        if added >= max_extra:
+            break
+        if any(ch.file_path == tf and ch.start_line <= tl <= ch.end_line for ch, _ in result):
+            continue
+        cand = (
+            db.query(RepoChunk)
+            .filter(
+                RepoChunk.repo_id == repo_id,
+                RepoChunk.file_path == tf,
+                RepoChunk.start_line <= tl,
+                RepoChunk.end_line >= tl,
+                RepoChunk.chunk_type != "file_summary",
+            )
+            .order_by((RepoChunk.end_line - RepoChunk.start_line).asc())
+            .first()
+        )
+        if cand is not None:
+            result.append((cand, round(min_score - 0.01, 4)))
+            added += 1
+    return result
+
+
+def retrieve_top_chunks(
+    db: Session,
+    repo_id: str,
+    query: str,
+    limit: int = 12,
+    edges: Optional[List[RepoEdge]] = None,
+) -> List[Tuple[RepoChunk, float]]:
     cfg = get_embedding_config()
     if cfg["enabled"]:
         try:
@@ -29,117 +140,131 @@ def retrieve_top_chunks(db: Session, repo_id: str, query: str, limit: int = 8) -
                     db.query(RepoChunk, dist_col)
                     .filter(RepoChunk.repo_id == repo_id, RepoChunk.embedding.is_not(None))
                     .order_by(dist_col.asc())
-                    .limit(limit * 3)
+                    .limit(limit * 5)
                     .all()
                 )
                 if rows:
-                    q_terms = {w.lower() for w in re.findall(r"[a-zA-Z0-9_]{3,}", query)}
-                    reranked: List[Tuple[RepoChunk, float]] = []
-                    for chunk, dist in rows:
-                        base_sim = 1.0 - float(dist)
-                        path_low = chunk.file_path.lower()
-                        sym_low = chunk.symbol_name.lower()
-                        bonus = 0.0
-                        for term in q_terms:
-                            if term in path_low or term in sym_low:
-                                bonus += 0.03
-                        # Prefer substantive code chunks over tiny 3-line metadata exports when scores are close
-                        line_span = chunk.end_line - chunk.start_line + 1
-                        if line_span >= 8 and chunk.symbol_name != "metadata":
-                            bonus += 0.015
-                        reranked.append((chunk, round(base_sim + bonus, 4)))
-                    reranked.sort(key=lambda x: x[1], reverse=True)
-                    return reranked[:limit]
+                    ranked = _rerank(query, [(c, 1.0 - float(d)) for c, d in rows])
+                    selected = select_diverse(ranked, limit)
+                    if edges:
+                        selected = add_edge_definition_chunks(db, repo_id, selected, edges)
+                    return selected
         except Exception:
-            pass
+            logger.exception("Vector retrieval failed; falling back to keyword retrieval")
 
-    # Fallback keyword retrieval if embeddings are disabled
     words = [w.lower() for w in re.findall(r"[a-zA-Z0-9_]{3,}", query)]
-    all_chunks = db.query(RepoChunk).filter(RepoChunk.repo_id == repo_id).limit(400).all()
+    all_chunks = db.query(RepoChunk).filter(RepoChunk.repo_id == repo_id).all()
     scored: List[Tuple[RepoChunk, float]] = []
     for ch in all_chunks:
         hay = f"{ch.file_path} {ch.symbol_name} {ch.content}".lower()
-        score = sum(2.0 if w in ch.symbol_name.lower() or w in ch.file_path.lower() else (1.0 if w in hay else 0.0) for w in words)
+        score = sum(
+            2.0 if (w in (ch.symbol_name or "").lower() or w in ch.file_path.lower()) else (1.0 if w in hay else 0.0)
+            for w in words
+        )
+        if ch.chunk_type == "file_summary":
+            score -= 0.5
         if score > 0:
             scored.append((ch, score))
     scored.sort(key=lambda x: x[1], reverse=True)
-    return scored[:limit] or [(c, 0.5) for c in all_chunks[:limit]]
+    selected = select_diverse(scored, limit)
+    if edges and selected:
+        selected = add_edge_definition_chunks(db, repo_id, selected, edges)
+    return selected or [(c, 0.5) for c in all_chunks[:limit]]
+
+
+DB_WORDS = re.compile(r"\b(database|db|postgres(?:ql)?|prisma|sql|orm|redis)\b", re.IGNORECASE)
+
+
+def mentioned_node_ids(answer_text: str, citations: List[Dict[str, Any]], components: List[RepoComponent]) -> List[str]:
+    """Components the answer actually talks about, in order of first appearance."""
+    positions: Dict[str, int] = {}
+    low = answer_text.lower()
+    for idx, c in enumerate(citations):
+        nid = c.get("node_id")
+        if nid and nid not in positions:
+            pos = low.find(c["file"].lower())
+            positions[nid] = pos if pos >= 0 else 10_000 + idx
+    for comp in components:
+        for needle in (comp.name.lower(), f"`{comp.node_id.lower()}`", f"({comp.node_id.lower()})"):
+            pos = low.find(needle)
+            if pos >= 0:
+                positions[comp.node_id] = min(positions.get(comp.node_id, pos), pos)
+        if comp.node_type == "database" and comp.node_id not in positions:
+            m = DB_WORDS.search(answer_text)
+            if m:
+                positions[comp.node_id] = m.start()
+    return [nid for nid, _ in sorted(positions.items(), key=lambda kv: kv[1])]
 
 
 def compute_flow_node_ids(
     question: str,
-    retrieved_chunks: List[Tuple[RepoChunk, float]],
+    answer_text: str,
+    citations: List[Dict[str, Any]],
     components: List[RepoComponent],
     edges: List[RepoEdge],
 ) -> List[str]:
-    """
-    For flow questions ('explain the login flow', 'how does a request reach the database'),
-    build an ordered path of node_ids connected along real edges in the repository graph.
-    """
+    """Ordered path along real graph edges, using ONLY components the answer mentions/cites."""
     if not is_flow_question(question) or not components:
         return []
-
-    comp_by_id = {c.node_id: c for c in components}
-    adj: Dict[str, List[str]] = {c.node_id: [] for c in components}
+    mentioned = mentioned_node_ids(answer_text, citations, components)
+    allowed = set(mentioned)
+    if len(allowed) < 2:
+        return []
+    order = {nid: i for i, nid in enumerate(mentioned)}
+    adj: Dict[str, List[str]] = {nid: [] for nid in allowed}
     for e in edges:
-        if e.source in adj and e.target in comp_by_id and e.target not in adj[e.source]:
+        if e.source in allowed and e.target in allowed and e.target not in adj[e.source]:
             adj[e.source].append(e.target)
+    for nid in adj:
+        adj[nid].sort(key=lambda n: order[n])
 
-    # Identify relevant components from the retrieved chunks and question keywords
-    q_low = question.lower()
-    rel_weights: Dict[str, float] = {c.node_id: 0.0 for c in components}
-    for idx, (ch, score) in enumerate(retrieved_chunks):
-        if ch.component_id in rel_weights:
-            rel_weights[ch.component_id] += max(0.2, score) * (1.5 if idx < 4 else 1.0)
+    best: List[str] = []
 
-    for c in components:
-        if c.name.lower() in q_low or c.node_id.lower() in q_low:
-            rel_weights[c.node_id] += 3.0
-        if ("database" in q_low or "db" in q_low or "postgres" in q_low or "login" in q_low or "auth" in q_low) and c.node_type == "database":
-            rel_weights[c.node_id] += 2.5
-        if ("login" in q_low or "auth" in q_low or "request" in q_low) and c.node_type in ("frontend", "api"):
-            rel_weights[c.node_id] += 1.5
-
-    # Choose start node (prefer a relevant frontend/entry node that has outgoing edges)
-    fe_candidates = [
-        c.node_id
-        for c in components
-        if c.node_type == "frontend" and adj.get(c.node_id)
-    ]
-    fe_candidates.sort(key=lambda nid: (rel_weights.get(nid, 0.0), len(adj.get(nid, []))), reverse=True)
-    start_id = fe_candidates[0] if fe_candidates else max(comp_by_id.keys(), key=lambda nid: rel_weights.get(nid, 0.0))
-
-    # Choose target sink (prefer database node if mentioned or relevant, else highest-weighted downstream service)
-    db_candidates = [c.node_id for c in components if c.node_type == "database"]
-    end_id: Optional[str] = db_candidates[0] if db_candidates else None
-
-    # Find a directed path of length 3..5 along real edges using weighted BFS/DFS
-    best_path: List[str] = [start_id]
-    best_score = -1.0
-
-    queue: deque[List[str]] = deque([[start_id]])
-    while queue:
-        path = queue.popleft()
-        last = path[-1]
-        if len(path) >= 2:
-            path_score = sum(rel_weights.get(n, 0.1) for n in path) + len(path) * 0.8
-            if end_id and last == end_id:
-                path_score += 4.0
-            # Bonus if path transitions frontend -> api/components -> service/lib -> database
-            types_in_path = [comp_by_id[n].node_type for n in path]
-            if len(set(types_in_path)) >= 2:
-                path_score += 1.5
-            if path_score > best_score:
-                best_score = path_score
-                best_path = path
-
-        if len(path) >= 5:
-            continue
-        for nxt in adj.get(last, []):
+    def dfs(path: List[str]) -> None:
+        nonlocal best
+        if len(path) > len(best) or (
+            len(path) == len(best) and sum(order[n] for n in path) < sum(order[n] for n in best)
+        ):
+            best = list(path)
+        for nxt in adj[path[-1]]:
             if nxt not in path:
-                queue.append([*path, nxt])
+                path.append(nxt)
+                dfs(path)
+                path.pop()
 
-    return best_path if len(best_path) >= 2 else []
+    for start in mentioned:
+        dfs([start])
+    return best if len(best) >= 2 else []
+
+
+CITATION_RE = re.compile(
+    r"([A-Za-z0-9_@.()\[\]-]+(?:/[A-Za-z0-9_@.()\[\]-]+)*\.[A-Za-z0-9]+):(\d+)(?:\s*-\s*(\d+))?"
+)
+
+
+def _clean_path(raw: str) -> str:
+    p = raw.strip().strip("`'\"")
+    # The model wraps citations as [path:line]. Strip ONE leading "[" that is not part of a
+    # Next.js dynamic segment (those look like "[postId]" and are always followed by "]").
+    if p.startswith("[") and not re.match(r"^\[[^\]/]+\]", p):
+        p = p[1:]
+    return p.lstrip("/")
+
+
+def allowed_spans(
+    retrieved_chunks: List[Tuple[RepoChunk, float]], edges: List[RepoEdge]
+) -> Dict[str, List[Tuple[int, int]]]:
+    """Line ranges the model was actually shown: retrieved chunks + edge evidence lines in the prompt."""
+    spans: Dict[str, List[Tuple[int, int]]] = {}
+    for ch, _ in retrieved_chunks:
+        spans.setdefault(ch.file_path, []).append((ch.start_line, ch.end_line))
+    for e in edges:
+        for ev in (e.evidence or [])[:5]:
+            if ev.get("source_file") and ev.get("source_line"):
+                spans.setdefault(ev["source_file"], []).append((ev["source_line"], ev["source_line"]))
+            if not ev.get("external") and ev.get("target_file") and ev.get("target_line"):
+                spans.setdefault(ev["target_file"], []).append((ev["target_line"], ev["target_line"]))
+    return spans
 
 
 def extract_citations_from_answer(
@@ -148,99 +273,71 @@ def extract_citations_from_answer(
     edges: List[RepoEdge],
     components: List[RepoComponent],
 ) -> List[Dict[str, Any]]:
-    """
-    Parse [file:line] or [file:start-end] citations from the LLM answer and match them to component node_ids.
-    Also falls back to top retrieved chunks if a cited file matches.
-    """
+    """Parse [file:line] / [file:start-end] citations exactly as written, and keep only those
+    that fall inside context the model was shown (retrieved chunks or edge evidence lines)."""
     file_to_comp: Dict[str, str] = {}
     comp_paths: List[Tuple[str, str]] = []
-    db_node_id = next((c.node_id for c in components if c.node_type == "database"), components[0].node_id if components else "app")
-
-    for ch, _ in retrieved_chunks:
-        file_to_comp[ch.file_path] = ch.component_id
-
     for c in components:
         if c.path:
-            comp_paths.append((c.path.lstrip("/"), c.node_id))
+            comp_paths.append((c.path.strip("/"), c.node_id))
         for mf in c.member_files or []:
             file_to_comp[mf] = c.node_id
-
+    for ch, _ in retrieved_chunks:
+        file_to_comp[ch.file_path] = ch.component_id
     comp_paths.sort(key=lambda x: len(x[0]), reverse=True)
 
-    def resolve_node_id_for_file(fpath: str) -> str:
-        clean = fpath.lstrip("/")
-        if clean in file_to_comp:
-            return file_to_comp[clean]
+    def node_for(fpath: str) -> Optional[str]:
+        if fpath in file_to_comp:
+            return file_to_comp[fpath]
         for prefix, nid in comp_paths:
-            if clean == prefix or clean.startswith(prefix + "/"):
+            if prefix and (fpath == prefix or fpath.startswith(prefix + "/")):
                 return nid
-        for c in components:
-            if clean in (c.evidence or []):
-                return c.node_id
-        return db_node_id
+        return None
 
+    spans = allowed_spans(retrieved_chunks, edges)
     citations: List[Dict[str, Any]] = []
-    seen: Set[Tuple[str, int]] = set()
+    seen: Set[Tuple[str, int, int]] = set()
+    dropped: List[str] = []
 
-    def add_citation(fpath: str, start_l: int, end_l: int) -> None:
-        clean_f = fpath.lstrip("/[(`'\"")
-        for ch, _ in retrieved_chunks:
-            if ch.file_path == clean_f and (ch.start_line <= start_l <= ch.end_line or ch.start_line == start_l):
-                end_l = max(end_l, ch.end_line)
-                break
-        key = (clean_f, start_l)
-        if key not in seen:
-            seen.add(key)
-            citations.append({
-                "file": clean_f,
-                "start_line": start_l,
-                "end_line": end_l,
-                "node_id": resolve_node_id_for_file(clean_f),
-            })
-
-    # 1. Match explicit [path/to/file.ext:12] or [path/to/file.ext:12-34] (including Next.js dynamic route segments like [postId] or [...nextauth])
-    pattern_direct = re.compile(r"([a-zA-Z0-9_()-]+/(?:[a-zA-Z0-9_.\[\]()-]+/)*[a-zA-Z0-9_.\[\]()-]+\.[a-zA-Z0-9]+):(\d+)(?:-(\d+))?")
-    for m in pattern_direct.finditer(answer_text):
-        fpath = m.group(1)
+    for m in CITATION_RE.finditer(answer_text):
+        fpath = _clean_path(m.group(1))
         start_l = int(m.group(2))
         end_l = int(m.group(3)) if m.group(3) else start_l
-        add_citation(fpath, start_l, end_l)
-
-    # 2. Match `path/to/file.ext` followed shortly by [file:12-34] or [line 12]
-    pattern_split = re.compile(
-        r"([a-zA-Z0-9_()-]+/(?:[a-zA-Z0-9_.\[\]()-]+/)*[a-zA-Z0-9_.\[\]()-]+\.[a-zA-Z0-9]+)[`\]\"']?\s*(?:\[file:|\[lines?\s*|:\s*)(\d+)(?:-(\d+))?"
-    )
-    for m in pattern_split.finditer(answer_text):
-        fpath = m.group(1)
-        start_l = int(m.group(2))
-        end_l = int(m.group(3)) if m.group(3) else start_l
-        add_citation(fpath, start_l, end_l)
-
-    # 3. Match bare file paths mentioned in the answer that match a retrieved chunk
-    pattern_file_only = re.compile(r"([a-zA-Z0-9_()-]+/(?:[a-zA-Z0-9_.\[\]()-]+/)*[a-zA-Z0-9_.\[\]()-]+\.[a-zA-Z0-9]+)")
-    for m in pattern_file_only.finditer(answer_text):
-        fpath = m.group(1).lstrip("/[(`'\"")
-        if any(c["file"] == fpath for c in citations):
+        if end_l < start_l:
+            start_l, end_l = end_l, start_l
+        file_spans = spans.get(fpath)
+        if not file_spans or not any(s <= start_l and end_l <= e for s, e in file_spans):
+            # Allow a range that overlaps shown context, clamped to it (model sometimes rounds ranges).
+            overlap = [(s, e) for s, e in (file_spans or []) if s <= end_l and start_l <= e]
+            if not overlap:
+                dropped.append(f"{fpath}:{start_l}-{end_l}")
+                continue
+            s, e = overlap[0]
+            start_l, end_l = max(start_l, s), min(end_l, e)
+        key = (fpath, start_l, end_l)
+        if key in seen:
             continue
-        for ch, _ in retrieved_chunks:
-            if ch.file_path == fpath:
-                add_citation(fpath, ch.start_line, ch.end_line)
-                break
+        seen.add(key)
+        citations.append({
+            "file": fpath,
+            "start_line": start_l,
+            "end_line": end_l,
+            "node_id": node_for(fpath),
+        })
 
-    # If the model output fewer than 2 explicit [file:line] citations, append top retrieved chunk citations
+    if dropped:
+        logger.warning("Dropped %d citation(s) outside retrieved context: %s", len(dropped), ", ".join(dropped[:10]))
+
     if not citations:
         for ch, _ in retrieved_chunks[:3]:
-            key = (ch.file_path, ch.start_line)
-            if key not in seen:
-                seen.add(key)
-                citations.append({
-                    "file": ch.file_path,
-                    "start_line": ch.start_line,
-                    "end_line": ch.end_line,
-                    "node_id": ch.component_id,
-                })
+            citations.append({
+                "file": ch.file_path,
+                "start_line": ch.start_line,
+                "end_line": ch.end_line,
+                "node_id": ch.component_id,
+            })
 
-    return citations[:8]
+    return citations[:12]
 
 
 def build_rag_prompt(
@@ -312,7 +409,7 @@ def build_rag_prompt(
         + "\n".join(comp_lines)
         + "\n\n=== DEPENDENCY EDGES & EXACT IMPORT EVIDENCE ===\n"
         + ("\n".join(edge_lines) if edge_lines else "No direct edges.")
-        + "\n\n=== RETRIEVED CODE CHUNKS (TOP 8 FROM PGVECTOR) ===\n"
+        + f"\n\n=== RETRIEVED CODE CHUNKS (TOP {len(retrieved_chunks)}) ===\n"
         + "\n\n".join(chunk_blocks)
         + f"\n\n=== USER QUESTION ===\n{question}\n\n"
         "Provide a clear, code-grounded answer citing every claim with [file:line]."
@@ -333,7 +430,6 @@ async def stream_repo_chat(
     system_prompt, user_context_prompt = build_rag_prompt(
         repo, message, retrieved_chunks, components, edges
     )
-    flow_nodes = compute_flow_node_ids(message, retrieved_chunks, components, edges)
 
     messages_payload: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
     for h in (history or [])[-4:]:
@@ -343,9 +439,6 @@ async def stream_repo_chat(
     messages_payload.append({"role": "user", "content": user_context_prompt})
 
     full_answer: List[str] = []
-
-    if flow_nodes:
-        yield f"data: {json.dumps({'type': 'flow', 'node_ids': flow_nodes})}\n\n"
 
     provider = llm_cfg["provider"]
     model = llm_cfg["model"]
@@ -418,6 +511,8 @@ async def stream_repo_chat(
 
     combined_text = "".join(full_answer)
     citations = extract_citations_from_answer(combined_text, retrieved_chunks, edges, components)
+    # The trail is derived from the finished answer and sent once, in the "done" event.
+    flow_nodes = compute_flow_node_ids(message, combined_text, citations, components, edges)
 
     done_payload = {
         "type": "done",

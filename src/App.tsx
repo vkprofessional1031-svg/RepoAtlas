@@ -59,7 +59,8 @@ export default function App() {
   const canvasHeight = canvasRef.current?.clientHeight || 600;
 
   function handleSelectCitation(c: ChatCitation) {
-    const target = s.nodes.find(item => item.id === c.node_id) || s.nodes[0];
+    // Only pan/pulse when the citation maps to a real node; otherwise just open the file.
+    const target = c.node_id ? s.nodes.find(item => item.id === c.node_id) : undefined;
     if (target) {
       s.setSelected(target.id);
       s.setView('System');

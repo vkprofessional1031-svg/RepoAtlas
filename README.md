@@ -50,3 +50,22 @@ npm run dev
 ```
 
 Open `http://localhost:5173` (or the port shown by Vite) and paste any public GitHub URL to map its architecture.
+
+## Tests
+
+Offline unit tests (no database, Redis or Ollama needed):
+
+```bash
+api/.venv/bin/pip install pytest
+api/.venv/bin/python -m pytest api/tests/test_chat_unit.py -q
+```
+
+Live chat regression eval on `shadcn-ui/taxonomy` (start Docker, the API, the worker and Ollama first):
+
+```bash
+api/.venv/bin/python -m api.tests.eval_chat
+# or reuse an already-indexed repo:
+api/.venv/bin/python -m api.tests.eval_chat --repo-id <REPO_ID>
+```
+
+It prints PASS/FAIL per check. Run it after every change to chat, retrieval or chunking.
