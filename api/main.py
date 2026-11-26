@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import os
 import re
 from contextlib import asynccontextmanager
@@ -78,6 +79,19 @@ class ChatRequest(BaseModel):
     history: List[Dict[str, Any]] = []
 
 
+ACTIVE_JOB_WINDOW = timedelta(minutes=3)
+
+
+def _is_recently_active(repo: Repository) -> bool:
+    last = repo.updated_at or repo.created_at
+    if last is None:
+        return False
+    if last.tzinfo is not None:
+        last = last.astimezone(timezone.utc).replace(tzinfo=None)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    return now - last < ACTIVE_JOB_WINDOW
+
+
 @app.post("/repos")
 def create_repo(payload: CreateRepoRequest, db: Session = Depends(get_db)):
     try:
@@ -94,8 +108,9 @@ def create_repo(payload: CreateRepoRequest, db: Session = Depends(get_db)):
         .order_by(Repository.created_at.desc())
         .first()
     )
-    if existing is not None and existing.stage not in ("done", "error"):
-        # Already indexing this repo: reuse the running job instead of starting a duplicate.
+    if existing is not None and existing.stage not in ("done", "error") and _is_recently_active(existing):
+        # Already indexing this repo right now: reuse that job instead of starting a duplicate.
+        # Jobs with no progress for a few minutes (e.g. the worker was stopped) are ignored.
         return {"repo_id": existing.id, "name": existing.name, "url": existing.url}
 
     repo = Repository(

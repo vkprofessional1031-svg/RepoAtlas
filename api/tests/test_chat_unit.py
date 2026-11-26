@@ -5,7 +5,7 @@ No database, Redis or Ollama needed.
 """
 from types import SimpleNamespace as NS
 
-from api.chat import compute_flow_node_ids, extract_citations_from_answer, select_diverse
+from api.chat import compute_flow_node_ids, numbered_excerpt, dependents_section, extract_citations_from_answer, select_diverse
 
 
 def chunk(path, start, end, comp, ctype="function", sym="x"):
@@ -110,3 +110,24 @@ def test_select_diverse_dedupes_limits_per_file_and_skips_contained():
     assert id(inner) not in ids and id(dup) not in ids
     assert sum(1 for c in out if c.file_path == "a.ts") == 3
     assert id(b) in ids
+
+
+def test_dependents_section_lists_every_component_with_edge_into_database():
+    sec = dependents_section("What depends on the database?", COMPONENTS, EDGES)
+    assert "(lib)" in sec and "(app_api)" in sec and "2 components" in sec
+
+
+def test_dependents_section_empty_for_other_questions():
+    assert dependents_section("Explain the login flow", COMPONENTS, EDGES) == ""
+
+
+def test_symbol_mentioned_without_citation_gets_grounded():
+    c = cites("The flow uses `authOptions` from the login page [app/(auth)/login/page.tsx:20].")
+    assert ("lib/auth.ts", 13, 85) in [(x["file"], x["start_line"], x["end_line"]) for x in c]
+
+
+def test_numbered_excerpt_keeps_matching_lines_from_long_chunks():
+    content = "\n".join([f"line {i}" for i in range(100)] + ["stripe.checkout.sessions.create({})"] + [f"tail {i}" for i in range(50)])
+    out = numbered_excerpt(content, 12, {"checkout"}, 600)
+    assert "112| stripe.checkout.sessions.create" in out
+    assert out.startswith("12| line 0")

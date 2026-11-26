@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import re
 from collections import deque
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple
@@ -21,6 +22,67 @@ def is_flow_question(message: str) -> bool:
 
 logger = logging.getLogger("repoatlas.chat")
 
+# Ollama's default context window is small (2-4k tokens) and it silently drops the START of
+# long prompts (system rules, components, edges). Give it room and keep the prompt within budget.
+LLM_NUM_CTX = int(os.getenv("LLM_NUM_CTX", "16384"))
+MAX_CHUNK_CHARS = 4500
+MIN_CHUNK_CHARS = 1200
+MAX_TOTAL_CHUNK_CHARS = 34000
+
+
+def numbered_excerpt(content: str, start_line: int, terms: Set[str], cap: int) -> str:
+    """Prefix every line with its real line number (helps exact citations). If the chunk is too
+    long, keep the first lines plus windows around lines that match the question's terms,
+    instead of blindly cutting the end off."""
+    lines = content.splitlines()
+    numbered = [f"{start_line + i}| {ln}" for i, ln in enumerate(lines)]
+    full = "\n".join(numbered)
+    if len(full) <= cap:
+        return full
+    keep: Set[int] = set(range(min(8, len(lines))))
+    for i, ln in enumerate(lines):
+        low = ln.lower()
+        if any(t in low for t in terms):
+            keep.update(range(max(0, i - 3), min(len(lines), i + 5)))
+    out: List[str] = []
+    used = 0
+    prev = -1
+    for i in sorted(keep):
+        if i != prev + 1 and prev >= 0:
+            out.append(f"… (lines {start_line + prev + 1}-{start_line + i - 1} omitted)")
+        line = numbered[i]
+        if used + len(line) > cap:
+            out.append("… (rest of chunk omitted)")
+            break
+        out.append(line)
+        used += len(line) + 1
+        prev = i
+    return "\n".join(out)
+
+# Query expansion so "login" also finds auth/session code, "database" finds db/prisma, etc.
+SYNONYMS = {
+    "login": ["auth", "signin", "session", "nextauth"],
+    "signin": ["auth", "login", "session"],
+    "auth": ["login", "session", "signin", "nextauth"],
+    "authentication": ["auth", "login", "session"],
+    "database": ["db", "prisma", "sql", "schema", "model"],
+    "db": ["database", "prisma", "schema"],
+    "subscription": ["stripe", "billing", "plan", "checkout", "webhook"],
+    "subscriptions": ["stripe", "billing", "plan", "checkout", "webhook"],
+    "billing": ["stripe", "subscription", "plan", "checkout"],
+    "payment": ["stripe", "checkout", "billing"],
+    "payments": ["stripe", "checkout", "billing"],
+    "stripe": ["webhook", "checkout", "billing", "subscription"],
+}
+STOPWORDS = {"the", "and", "for", "how", "what", "where", "are", "does", "this", "that", "explain", "with", "from", "handled", "depends", "work", "works"}
+
+
+def query_terms(query: str) -> Set[str]:
+    terms = {w.lower() for w in re.findall(r"[a-zA-Z0-9_]{3,}", query)} - STOPWORDS
+    for t in list(terms):
+        terms.update(SYNONYMS.get(t, []))
+    return terms
+
 SUMMARY_PENALTY = 0.06
 MAX_CHUNKS_PER_FILE = 3
 
@@ -35,7 +97,7 @@ def _contains(outer: RepoChunk, inner: RepoChunk) -> bool:
 
 def _rerank(query: str, rows: List[Tuple[RepoChunk, float]]) -> List[Tuple[RepoChunk, float]]:
     """rows hold (chunk, similarity). Adds small keyword bonuses and penalizes file summaries."""
-    q_terms = {w.lower() for w in re.findall(r"[a-zA-Z0-9_]{3,}", query)}
+    q_terms = query_terms(query)
     out: List[Tuple[RepoChunk, float]] = []
     for chunk, sim in rows:
         path_low = chunk.file_path.lower()
@@ -123,6 +185,29 @@ def add_edge_definition_chunks(
     return result
 
 
+def keyword_candidates(db: Session, repo_id: str, query: str, qvec: List[float], limit: int = 30) -> List[Tuple[RepoChunk, float]]:
+    """Chunks whose file path or symbol matches a query term (incl. synonyms). Scored with the
+    same cosine similarity so they compete fairly with the pure vector results."""
+    terms = [t for t in query_terms(query) if len(t) >= 3]
+    if not terms:
+        return []
+    from sqlalchemy import or_, func
+
+    conds = []
+    for t in terms:
+        conds.append(func.lower(RepoChunk.file_path).contains(t))
+        conds.append(func.lower(RepoChunk.symbol_name).contains(t))
+    dist_col = RepoChunk.embedding.cosine_distance(qvec).label("distance")
+    rows = (
+        db.query(RepoChunk, dist_col)
+        .filter(RepoChunk.repo_id == repo_id, RepoChunk.embedding.is_not(None), or_(*conds))
+        .order_by(dist_col.asc())
+        .limit(limit)
+        .all()
+    )
+    return [(c, 1.0 - float(d)) for c, d in rows]
+
+
 def retrieve_top_chunks(
     db: Session,
     repo_id: str,
@@ -144,7 +229,10 @@ def retrieve_top_chunks(
                     .all()
                 )
                 if rows:
-                    ranked = _rerank(query, [(c, 1.0 - float(d)) for c, d in rows])
+                    candidates = {(c.file_path, c.start_line, c.end_line, c.chunk_type): (c, 1.0 - float(d)) for c, d in rows}
+                    for kc, ksim in keyword_candidates(db, repo_id, query, qvecs[0]):
+                        candidates.setdefault((kc.file_path, kc.start_line, kc.end_line, kc.chunk_type), (kc, ksim))
+                    ranked = _rerank(query, list(candidates.values()))
                     selected = select_diverse(ranked, limit)
                     if edges:
                         selected = add_edge_definition_chunks(db, repo_id, selected, edges)
@@ -328,6 +416,26 @@ def extract_citations_from_answer(
     if dropped:
         logger.warning("Dropped %d citation(s) outside retrieved context: %s", len(dropped), ", ".join(dropped[:10]))
 
+    # Symbol grounding: if the answer names a symbol defined in the shown context (e.g. `authOptions`)
+    # but never cited its file, cite the definition so the claim is still traceable.
+    cited_files = {c["file"] for c in citations}
+    definitions: Dict[str, Tuple[str, int, int]] = {}
+    for ch, _ in retrieved_chunks:
+        sym = (ch.symbol_name or "").split(" ")[0]
+        if ch.chunk_type != "file_summary" and len(sym) >= 4 and sym not in definitions:
+            definitions[sym] = (ch.file_path, ch.start_line, ch.end_line)
+    for e in edges:
+        for ev in (e.evidence or [])[:5]:
+            sym = ev.get("symbol") or ""
+            if len(sym) >= 4 and not ev.get("external") and ev.get("target_file") and ev.get("target_line") and sym not in definitions:
+                definitions[sym] = (ev["target_file"], ev["target_line"], ev["target_line"])
+    for sym, (fpath, s_l, e_l) in definitions.items():
+        if fpath in cited_files:
+            continue
+        if re.search(r"(?<![A-Za-z0-9_])" + re.escape(sym) + r"(?![A-Za-z0-9_])", answer_text):
+            citations.append({"file": fpath, "start_line": s_l, "end_line": e_l, "node_id": node_for(fpath)})
+            cited_files.add(fpath)
+
     if not citations:
         for ch, _ in retrieved_chunks[:3]:
             citations.append({
@@ -338,6 +446,33 @@ def extract_citations_from_answer(
             })
 
     return citations[:12]
+
+
+DEPENDS_RE = re.compile(r"\b(depend\w*|uses?|using|calls?|imports?|relies|connected to)\b", re.IGNORECASE)
+
+
+def dependents_section(question: str, components: List[RepoComponent], edges: List[RepoEdge]) -> str:
+    """For 'what depends on X' questions, give the model the COMPLETE list from the graph so it
+    can't silently skip a component."""
+    if not DEPENDS_RE.search(question):
+        return ""
+    q_low = question.lower()
+    comp_by_id = {c.node_id: c for c in components}
+    targets = [
+        c for c in components
+        if c.name.lower() in q_low
+        or c.node_id.lower() in q_low
+        or (c.node_type == "database" and DB_WORDS.search(question))
+    ]
+    lines: List[str] = []
+    for t in targets:
+        srcs = sorted({e.source for e in edges if e.target == t.node_id and e.source in comp_by_id})
+        if srcs:
+            names = ", ".join(f"`{comp_by_id[s].name}` ({s})" for s in srcs)
+            lines.append(f"- `{t.name}` ({t.node_id}) is depended on by {len(srcs)} components: {names}")
+    if not lines:
+        return ""
+    return "\n\n=== COMPLETE DEPENDENT LIST FROM THE GRAPH (mention every one) ===\n" + "\n".join(lines)
 
 
 def build_rag_prompt(
@@ -386,12 +521,16 @@ def build_rag_prompt(
         edge_lines.append(f"- Edge `{src_name}` ({e.source}) -> `{tgt_name}` ({e.target}) [symbols: {', '.join(e.symbols or [e.label])}]: " + "; ".join(ev_strs))
 
     chunk_blocks: List[str] = []
+    terms = query_terms(question)
+    # Every retrieved chunk is shown; long ones are trimmed to the lines that matter.
+    cap = max(MIN_CHUNK_CHARS, min(MAX_CHUNK_CHARS, MAX_TOTAL_CHUNK_CHARS // max(1, len(retrieved_chunks))))
     for idx, (ch, score) in enumerate(retrieved_chunks, start=1):
+        body = numbered_excerpt(ch.content, ch.start_line, terms, cap)
         comp_name = comp_by_id[ch.component_id].name if ch.component_id in comp_by_id else ch.component_id
         chunk_blocks.append(
             f"--- CHUNK {idx}: [{ch.file_path}:{ch.start_line}-{ch.end_line}] "
             f"(symbol=`{ch.symbol_name}`, type={ch.chunk_type}, component=`{comp_name}` / {ch.component_id}, similarity={score}) ---\n"
-            f"{ch.content}"
+            f"{body}"
         )
 
     system_prompt = (
@@ -399,8 +538,12 @@ def build_rag_prompt(
         "RULES:\n"
         "1. Answer ONLY from the provided repository architecture graph, dependency edge evidence, and code chunks.\n"
         "2. If something is not present in the provided context or you are unsure, explicitly state that it is not shown in the provided code.\n"
+        "Code lines are prefixed with their real line number (e.g. `23| code`); use those numbers in citations.\n"
         "3. Cite every claim using exact bracketed file and line references in the format [path/to/file.ts:12] or [path/to/file.ts:12-34] (always put the real file path inside the brackets, never write literal '[file:12]').\n"
-        "4. Be concise, technical, and directly name the components, functions, and files involved."
+        "4. Be concise, technical, and directly name the components, functions, and files involved.\n"
+        "5. For 'what depends on X' questions, list EVERY component that has a dependency edge into X, using the edge evidence.\n"
+        "6. For flows, follow the request from the UI through API routes and services down to the data layer, naming each hop.\n"
+        "7. Name the key calls in the code you cite (e.g. `db.user.findFirst(...)`, `stripe.checkout.sessions.create(...)`), not just the file."
     )
 
     user_context_prompt = (
@@ -409,6 +552,7 @@ def build_rag_prompt(
         + "\n".join(comp_lines)
         + "\n\n=== DEPENDENCY EDGES & EXACT IMPORT EVIDENCE ===\n"
         + ("\n".join(edge_lines) if edge_lines else "No direct edges.")
+        + dependents_section(question, components, edges)
         + f"\n\n=== RETRIEVED CODE CHUNKS (TOP {len(retrieved_chunks)}) ===\n"
         + "\n\n".join(chunk_blocks)
         + f"\n\n=== USER QUESTION ===\n{question}\n\n"
@@ -453,7 +597,7 @@ async def stream_repo_chat(
                         "model": model,
                         "messages": messages_payload,
                         "stream": True,
-                        "options": {"temperature": 0.1},
+                        "options": {"temperature": 0, "seed": 7, "num_ctx": LLM_NUM_CTX},
                     },
                 ) as resp:
                     resp.raise_for_status()

@@ -22,7 +22,9 @@ CASES = [
     {
         "question": "Explain the login flow",
         "must_cite": ["lib/auth.ts"],
-        "must_mention": ["authOptions", "db"],
+        "must_mention": ["authOptions"],
+        # Fact: login reaches the database (any wording of it).
+        "must_mention_any": [["db", "database", "Prisma", "PostgreSQL"]],
         "must_list_nodes": [],
         "flow": True,
     },
@@ -40,7 +42,9 @@ CASES = [
             "app/api/webhooks/stripe/route.ts",
             "lib/subscription.ts",
         ],
-        "must_mention": ["checkout.sessions.create"],
+        # Fact: the route creates a Stripe Checkout session (any wording of it).
+        "must_mention_any": [["checkout.sessions.create", "checkout session", "Checkout session"]],
+        "must_mention": [],
         "must_list_nodes": [],
         "flow": False,
     },
@@ -51,14 +55,24 @@ def index_repo(client: httpx.Client) -> str:
     r = client.post(f"{API}/repos", json={"url": REPO_URL})
     r.raise_for_status()
     repo_id = r.json()["repo_id"]
+    print(f"Indexing {REPO_URL} (repo_id={repo_id})…")
+    s: dict = {}
+    last_msg = None
     for _ in range(300):
         s = client.get(f"{API}/repos/{repo_id}/status").json()
+        msg = f"  {s.get('stage')} {s.get('progress')}% · {s.get('message')}"
+        if msg != last_msg:
+            print(msg)
+            last_msg = msg
         if s["stage"] == "done":
             return repo_id
         if s["stage"] == "error":
             raise SystemExit(f"Indexing failed: {s}")
         time.sleep(2)
-    raise SystemExit("Indexing timed out")
+    raise SystemExit(
+        f"Indexing timed out after 10 minutes. Last status: {s}\n"
+        "Check that the RQ worker terminal is running and shows the job being processed."
+    )
 
 
 def ask(client: httpx.Client, repo_id: str, question: str) -> dict:
@@ -90,6 +104,8 @@ def main() -> int:
     with httpx.Client(timeout=60) as client:
         repo_id = args.repo_id or index_repo(client)
         print(f"repo_id={repo_id}")
+        graph = client.get(f"{API}/repos/{repo_id}/graph").json()
+        names = {n["id"]: n.get("name", n["id"]) for n in graph.get("nodes", [])}
 
         def file_lines(path: str):
             if path not in file_cache:
@@ -109,8 +125,16 @@ def main() -> int:
                 check(f in cited_files, f"cites {f}")
             for word in case["must_mention"]:
                 check(word in text, f"mentions `{word}`")
+            for options in case.get("must_mention_any", []):
+                check(any(o.lower() in text.lower() for o in options), f"mentions one of {options}")
             for nid in case["must_list_nodes"]:
-                check(nid in node_ids or f"`{nid}`" in text or f"({nid})" in text, f"lists component {nid}")
+                listed = (
+                    nid in node_ids
+                    or f"`{nid}`" in text
+                    or f"({nid})" in text
+                    or (nid in names and names[nid].lower() in text.lower())
+                )
+                check(listed, f"lists component {nid} ({names.get(nid, '?')})")
 
             for c in cits:
                 lines = file_lines(c["file"])
@@ -133,4 +157,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except httpx.ConnectError:
+        sys.exit(
+            "Could not reach the API at http://localhost:8000.\n"
+            "Start it in its own terminal first:\n"
+            "  api/.venv/bin/uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload"
+        )
