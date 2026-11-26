@@ -184,7 +184,7 @@ export default function App() {
         </div>
       </header>
 
-      {s.screen === 'landing' && <Landing repo={s.repo} setRepo={s.setRepo} startMappingRepository={s.startMappingRepository} loadSampleWorkspace={s.loadSampleWorkspace} previewMap={renderMap(true)} />}
+      {s.screen === 'landing' && <Landing repo={s.repo} setRepo={s.setRepo} startMappingRepository={s.startMappingRepository} />}
       {s.screen === 'indexing' && (
         <Indexing
           repo={s.repo}

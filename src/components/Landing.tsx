@@ -1,4 +1,3 @@
-import React from 'react';
 import { button, glass, primary } from '../styles/tokens';
 import { Icon, IconName } from './Icon';
 
@@ -6,11 +5,9 @@ interface LandingProps {
   repo: string;
   setRepo: (r: string) => void;
   startMappingRepository: (url?: string) => void;
-  loadSampleWorkspace: () => void;
-  previewMap: React.ReactNode;
 }
 
-export function Landing({ repo, setRepo, startMappingRepository, loadSampleWorkspace, previewMap }: LandingProps) {
+export function Landing({ repo, setRepo, startMappingRepository }: LandingProps) {
   return (
     <main className="relative mx-auto max-w-6xl px-6 pb-14 pt-20 text-center">
       <h1 className="mx-auto mt-7 max-w-4xl text-5xl font-semibold leading-[1.1] tracking-[-.05em] md:text-7xl">
@@ -57,14 +54,7 @@ export function Landing({ repo, setRepo, startMappingRepository, loadSampleWorks
           </button>
         ))}
       </div>
-      <button className="mt-6 min-h-11 text-sm text-cyan-200 light:text-cyan-800 hover:underline" onClick={loadSampleWorkspace}>
-        Try sample →
-      </button>
-      <div className={`${glass} relative mx-auto mt-10 h-80 overflow-hidden rounded-3xl`}>
-        <div className="absolute left-1/2 top-[-40px] -translate-x-1/2">{previewMap}</div>
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-[var(--atlas-bg)] to-transparent" />
-      </div>
-      <div className="mt-5 grid gap-4 text-left md:grid-cols-4">
+      <div className="mt-16 grid gap-4 text-left md:grid-cols-4">
         {[
           ['map', 'Code-level Map', 'The whole system, down to the file.'],
           ['chat', 'Chat on Diagram', 'Answers grounded in your code.'],
