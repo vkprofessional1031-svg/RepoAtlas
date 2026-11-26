@@ -47,6 +47,16 @@ export function useWorkspaceState() {
     return id === 'db' ? ['schema.sql', 'migrations.sql'] : id === 'auth' ? ['login.ts', 'session.ts'] : ['index.ts', 'handlers.ts'];
   };
 
+  // Opening a different repository starts with a clean workspace.
+  useEffect(() => {
+    setPending(false);
+    setMode('Explore');
+    setMessages([]);
+    setLoginTrail(false);
+    setTrailNodeIds([]);
+    setModal(null);
+  }, [indexing.activeRepoId]);
+
   useEffect(() => {
     setLoginStep(0);
     if (!loginTrail) return;
@@ -122,6 +132,12 @@ export function useWorkspaceState() {
   }
 
   function proposeChange() {
+    if (indexing.activeRepoId) {
+      // Real repositories: AI code changes + pull requests are not built yet, so don't show the sample diff.
+      setMode('Explore');
+      notify('Code changes and pull requests are coming soon.');
+      return;
+    }
     setPending(true);
     setMode('Changes');
     setLoginTrail(false);

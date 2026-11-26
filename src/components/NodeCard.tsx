@@ -55,7 +55,7 @@ export function NodeCard({
   const subline = nodeSubtext(n);
   const countLabel = n.inferred
     ? `${n.evidence?.length || n.files} evidence`
-    : `${n.files} files`;
+    : `${n.files} ${n.files === 1 ? 'file' : 'files'}`;
 
   return (
     <button

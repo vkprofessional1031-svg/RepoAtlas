@@ -2,6 +2,10 @@
 @import 'tailwindcss';
 @custom-variant light (&:where([data-theme="light"], [data-theme="light"] *));
 
+/* Native scrollbars follow the theme (no white bars in dark mode) */
+[data-theme="dark"] { color-scheme: dark; }
+[data-theme="light"] { color-scheme: light; }
+
 @theme {
   --font-sans: 'Inter', sans-serif;
   --font-mono: 'JetBrains Mono', monospace;

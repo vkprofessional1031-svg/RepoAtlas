@@ -26,6 +26,48 @@ IGNORED_TOP_DIRS = {
 }
 
 
+
+# External services detected from imports: key -> display spec
+EXTERNAL_SERVICE_SPECS: Dict[str, Dict[str, str]] = {
+    "llm": {"name": "LLM API ({providers})", "label": "AI MODEL", "type": "service", "icon": "spark", "color": "#c4b5fd"},
+    "vector_db": {"name": "{providers}", "label": "VECTOR DATABASE", "type": "database", "icon": "database", "color": "#7dd3fc"},
+    "docker": {"name": "Docker", "label": "CONTAINER RUNTIME", "type": "service", "icon": "box", "color": "#67e8f9"},
+    "payments": {"name": "{providers}", "label": "PAYMENTS API", "type": "service", "icon": "credit", "color": "#f9a8d4"},
+    "email": {"name": "Email ({providers})", "label": "EMAIL SERVICE", "type": "service", "icon": "server", "color": "#fcd34d"},
+}
+
+# module root -> (service key, provider display name)
+EXTERNAL_MODULES: Dict[str, Tuple[str, str]] = {
+    "groq": ("llm", "Groq"), "groq-sdk": ("llm", "Groq"),
+    "openai": ("llm", "OpenAI"), "anthropic": ("llm", "Anthropic"), "@anthropic-ai/sdk": ("llm", "Anthropic"),
+    "google.generativeai": ("llm", "Gemini"), "@google/generative-ai": ("llm", "Gemini"),
+    "cohere": ("llm", "Cohere"), "mistralai": ("llm", "Mistral"), "ollama": ("llm", "Ollama"),
+    "chromadb": ("vector_db", "ChromaDB"), "pinecone": ("vector_db", "Pinecone"),
+    "@pinecone-database/pinecone": ("vector_db", "Pinecone"), "qdrant_client": ("vector_db", "Qdrant"),
+    "weaviate": ("vector_db", "Weaviate"), "faiss": ("vector_db", "FAISS"),
+    "docker": ("docker", "Docker"), "dockerode": ("docker", "Docker"),
+    "stripe": ("payments", "Stripe"),
+    "postmark": ("email", "Postmark"), "resend": ("email", "Resend"),
+    "nodemailer": ("email", "Nodemailer"), "@sendgrid/mail": ("email", "SendGrid"), "sendgrid": ("email", "SendGrid"),
+}
+
+
+def match_external_service(module: str) -> Optional[Tuple[str, str]]:
+    """Map an import module to an external service, e.g. 'groq' -> ('llm', 'Groq')."""
+    if not module or module.startswith((".", "/", "@/", "~/")):
+        return None
+    if module in EXTERNAL_MODULES:
+        return EXTERNAL_MODULES[module]
+    if module.startswith("@"):
+        scoped = "/".join(module.split("/")[:2])
+        return EXTERNAL_MODULES.get(scoped)
+    root = module.split("/")[0]
+    if root in EXTERNAL_MODULES:
+        return EXTERNAL_MODULES[root]
+    dotted = ".".join(module.split(".")[:2])
+    return EXTERNAL_MODULES.get(dotted) or EXTERNAL_MODULES.get(module.split(".")[0])
+
+
 def detect_tech_stack(repo_dir: Path, parsed_files: List[Dict[str, Any]]) -> List[str]:
     stack: List[str] = []
     lang_counts = Counter(
@@ -617,6 +659,62 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
         nodes.append(queue_node)
         node_by_id[queue_node_id] = queue_node
 
+    # Detect external services from real import statements (LLM APIs, vector DBs, Docker, payments, email).
+    # Each service becomes an inferred node; edges carry the exact import line as evidence.
+    ext_hits: List[Tuple[str, str, str, int, str]] = []  # (src_nid, service_key, file, line, module)
+    ext_providers: Dict[str, List[str]] = defaultdict(list)
+    ext_evidence: Dict[str, List[str]] = defaultdict(list)
+    for f in parsed_files:
+        src = file_to_node.get(f["path"])
+        if not src:
+            continue
+        for imp in f.get("imports", []):
+            if imp.get("type_only"):
+                continue
+            mod = (imp.get("module") or "").strip()
+            hit = match_external_service(mod)
+            if not hit:
+                continue
+            key, provider = hit
+            ext_hits.append((src, key, f["path"], int(imp.get("line") or 1), mod))
+            if provider not in ext_providers[key]:
+                ext_providers[key].append(provider)
+            if f["path"] not in ext_evidence[key]:
+                ext_evidence[key].append(f["path"])
+    ext_node_ids: Dict[str, str] = {}
+    for key, providers in ext_providers.items():
+        spec = EXTERNAL_SERVICE_SPECS[key]
+        nid = f"ext_{key}"
+        if nid in node_by_id:
+            continue
+        evidence = ext_evidence[key]
+        name = spec["name"].format(providers=" / ".join(providers))
+        node = {
+            "id": nid,
+            "name": name,
+            "label": spec["label"],
+            "type": spec["type"],
+            "path": None,
+            "inferred": True,
+            "external": True,
+            "grouped": False,
+            "memberFiles": [],
+            "evidence": evidence[:12],
+            "files": len(evidence),
+            "functions": 0,
+            "language": providers[0],
+            "icon": spec["icon"],
+            "color": spec["color"],
+            "topFiles": [Path(x).name for x in evidence[:3]],
+            "keyFiles": [{"name": Path(x).name, "path": x, "functions": 0} for x in evidence[:6]],
+            "routes": [],
+            "dbModels": [],
+            "description": f"External {spec['label'].lower()} ({', '.join(providers)}) imported in {len(evidence)} files.",
+        }
+        nodes.append(node)
+        node_by_id[nid] = node
+        ext_node_ids[key] = nid
+
     workspace_pkg_to_node: Dict[str, str] = {}
     for f in parsed_files:
         if Path(f["path"]).name == "package.json":
@@ -911,6 +1009,21 @@ def build_architecture_graph(repo_dir: Path, parsed_files: List[Dict[str, Any]])
                     "target_line": 1,
                     "symbol": "enqueue",
                 })
+
+    for src, key, fpath, line, mod in ext_hits:
+        nid = ext_node_ids.get(key)
+        if not nid or src == nid:
+            continue
+        pair = (src, nid)
+        edge_symbols[pair][mod.split(".")[0].split("/")[-1] if not mod.startswith("@") else mod] += 1
+        edge_evidence[pair].append({
+            "source_file": fpath,
+            "source_line": line,
+            "target_file": mod,
+            "target_line": None,
+            "symbol": mod,
+            "external": True,
+        })
 
     fe_nodes = [n for n in nodes if n["type"] == "frontend"]
     sdk_nodes = [n for n in nodes if n["type"] == "library" and "client" in (n.get("path") or "").lower()]

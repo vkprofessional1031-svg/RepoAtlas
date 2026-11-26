@@ -57,7 +57,7 @@ export function WorkspaceView({
             <span className="h-1.5 w-1.5 rounded-full bg-emerald-300 shadow-[0_0_8px_#34d39980]" />
             Synced just now
           </span>
-          <button className={`${button} flex items-center gap-2 border border-white/10 light:border-slate-900/10`} onClick={() => s.setTimeline(v => !v)} aria-pressed={s.timeline}>
+          <button className={`${button} flex items-center gap-2 border border-white/10 light:border-slate-900/10`} onClick={() => (s.activeRepoId ? s.notify('Architecture history is coming soon.') : s.setTimeline(v => !v))} aria-pressed={s.timeline}>
             <Icon name="clock" />
             History
           </button>
@@ -239,7 +239,7 @@ export function WorkspaceView({
           />
         )}
       </div>
-      {s.timeline && <HistoryPanel commit={s.commit} setCommit={s.setCommit} setTimeline={s.setTimeline} setDetail={s.setDetail} />}
+      {s.timeline && !s.activeRepoId && <HistoryPanel commit={s.commit} setCommit={s.setCommit} setTimeline={s.setTimeline} setDetail={s.setDetail} />}
       <footer className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-t border-white/[0.07] light:border-slate-900/10 px-5 py-2 text-xs text-[var(--atlas-muted)]">
         <span className="flex items-center gap-2">
           <span className="h-1.5 w-1.5 rounded-full bg-emerald-300" />
