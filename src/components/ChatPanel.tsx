@@ -1,6 +1,7 @@
 import { ChatCitation } from '../api/client';
 import { GraphNode, Message } from '../data/sample';
 import { button, glass } from '../styles/tokens';
+import { ChatMarkdown } from './ChatMarkdown';
 import { Icon, IconName } from './Icon';
 
 interface ChatPanelProps {
@@ -103,7 +104,7 @@ export function ChatPanel({
           {messages.map((m, i) => (
             <div key={i} className={`mt-5 rounded-2xl p-3 text-sm leading-6 ${m.role === 'user' ? 'border border-violet-300/15 bg-violet-400/10' : 'bg-white/[0.025]'}`}>
               <p className="mb-2 text-xs font-medium text-violet-200 light:text-violet-800">{m.role === 'user' ? 'YOU' : '✧ ATLAS'}</p>
-              <div className="whitespace-pre-wrap">{m.text}</div>
+              {m.role === 'atlas' ? <ChatMarkdown text={m.text} onCite={onSelectCitation} /> : <div className="whitespace-pre-wrap">{m.text}</div>}
               {m.role === 'atlas' && m.citations && m.citations.length > 0 && (
                 <div className="mt-3 flex flex-wrap gap-1.5">
                   {m.citations.map((c, ci) => {

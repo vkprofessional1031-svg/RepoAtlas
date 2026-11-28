@@ -144,13 +144,18 @@ def add_edge_definition_chunks(
     selected: List[Tuple[RepoChunk, float]],
     edges: List[RepoEdge],
     max_extra: int = 4,
+    one_hop: bool = False,
 ) -> List[Tuple[RepoChunk, float]]:
     """For edges between components already present in `selected`, include the chunk that
-    defines each imported symbol (target_file:target_line) if it is not already selected."""
+    defines each imported symbol (target_file:target_line) if it is not already selected.
+    With one_hop=True (flow questions) also follow edges OUT of selected components, so the
+    function a flow goes through (e.g. run_pipeline) is shown, not guessed."""
     comp_ids = {ch.component_id for ch, _ in selected}
+    inner = [e for e in edges if e.source in comp_ids and e.target in comp_ids]
+    outer = [e for e in edges if one_hop and e.source in comp_ids and e.target not in comp_ids]
     wanted: List[Tuple[str, int]] = []
-    for e in edges:
-        if e.source in comp_ids and e.target in comp_ids:
+    for e in inner + outer:
+        if True:
             for ev in e.evidence or []:
                 tf, tl = ev.get("target_file"), ev.get("target_line")
                 if ev.get("external") or not tf or not tl:
@@ -208,6 +213,32 @@ def keyword_candidates(db: Session, repo_id: str, query: str, qvec: List[float],
     return [(c, 1.0 - float(d)) for c, d in rows]
 
 
+def hub_chunks(db: Session, repo_id: str, edges: List[RepoEdge], limit: int = 2) -> List[RepoChunk]:
+    """Functions that wire several components together (e.g. an orchestrator's run_pipeline).
+    Found by counting how many symbols imported from OTHER components appear in each chunk."""
+    symbols_by_file: Dict[str, Set[str]] = {}
+    for e in edges:
+        for ev in e.evidence or []:
+            src, sym = ev.get("source_file"), ev.get("symbol")
+            if src and sym and not ev.get("external"):
+                symbols_by_file.setdefault(src, set()).add(sym)
+    hub_files = [f for f, syms in symbols_by_file.items() if len(syms) >= 3]
+    if not hub_files:
+        return []
+    scored: List[Tuple[int, int, RepoChunk]] = []
+    for ch in (
+        db.query(RepoChunk)
+        .filter(RepoChunk.repo_id == repo_id, RepoChunk.file_path.in_(hub_files), RepoChunk.chunk_type != "file_summary")
+        .all()
+    ):
+        syms = symbols_by_file.get(ch.file_path, set())
+        hits = sum(1 for s in syms if re.search(r"(?<![A-Za-z0-9_])" + re.escape(s) + r"\s*\(", ch.content or ""))
+        if hits >= 3:
+            scored.append((hits, -(ch.end_line - ch.start_line), ch))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [ch for _, _, ch in scored[:limit]]
+
+
 def retrieve_top_chunks(
     db: Session,
     repo_id: str,
@@ -235,7 +266,15 @@ def retrieve_top_chunks(
                     ranked = _rerank(query, list(candidates.values()))
                     selected = select_diverse(ranked, limit)
                     if edges:
-                        selected = add_edge_definition_chunks(db, repo_id, selected, edges)
+                        flow = is_flow_question(query)
+                        if flow:
+                            top = max((sc for _, sc in selected), default=0.7)
+                            for hub in hub_chunks(db, repo_id, edges):
+                                if not any(_contains(sel, hub) for sel, _ in selected):
+                                    selected.insert(0, (hub, round(top + 0.01, 4)))
+                        selected = add_edge_definition_chunks(
+                            db, repo_id, selected, edges, max_extra=6 if flow else 4, one_hop=flow
+                        )
                     return selected
         except Exception:
             logger.exception("Vector retrieval failed; falling back to keyword retrieval")
@@ -543,7 +582,8 @@ def build_rag_prompt(
         "4. Be concise, technical, and directly name the components, functions, and files involved.\n"
         "5. For 'what depends on X' questions, list EVERY component that has a dependency edge into X, using the edge evidence.\n"
         "6. For flows, follow the request from the UI through API routes and services down to the data layer, naming each hop.\n"
-        "7. Name the key calls in the code you cite (e.g. `db.user.findFirst(...)`, `stripe.checkout.sessions.create(...)`), not just the file."
+        "7. Name the key calls in the code you cite (e.g. `db.user.findFirst(...)`, `stripe.checkout.sessions.create(...)`), not just the file.\n"
+        "8. Describe steps in the order they appear in the code shown. Never invent a call or step that is not in the provided code."
     )
 
     user_context_prompt = (
