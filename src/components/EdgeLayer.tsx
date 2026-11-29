@@ -18,6 +18,7 @@ interface EdgeLayerProps {
   light: boolean;
   riskColor: (id: string) => string;
   view: string;
+  focusNode?: string | null;
 }
 
 export function EdgeLayer({
@@ -37,6 +38,7 @@ export function EdgeLayer({
   light,
   riskColor,
   view,
+  focusNode = null,
 }: EdgeLayerProps) {
   const activeTrailEdges = trailEdgeIndices && trailEdgeIndices.length > 0 ? trailEdgeIndices : loginEdges;
   return (
@@ -52,11 +54,12 @@ export function EdgeLayer({
         if (!from || !to) return null;
         const { sameRow, x1, y1, x2, y2 } = edgePoints(from, to);
         const path = `M${x1} ${y1} C${x1} ${y1 + (sameRow ? 0 : 30)},${x2} ${y2 - (sameRow ? 0 : 30)},${x2} ${y2}`;
+        const touchesFocus = !!focusNode && (from.id === focusNode || to.id === focusNode);
         const onImpactPath = distances[from.id] !== undefined && distances[to.id] !== undefined && distances[from.id] === distances[to.id] + 1;
         const step = activeTrailEdges.indexOf(i) + 1;
         const trail = loginTrail && step > 0 && loginStep >= step && !impact;
         const color =
-          hoverEdge === i || edgeDetail === i
+          hoverEdge === i || edgeDetail === i || touchesFocus
             ? light
               ? '#6d28d9'
               : '#e9d5ff'
@@ -71,12 +74,12 @@ export function EdgeLayer({
                   : '#818cad';
 
         return (
-          <g key={i} style={{ opacity: impact && !onImpactPath ? 0.15 : 1 }}>
+          <g key={i} style={{ opacity: (impact && !onImpactPath) || (focusNode && !touchesFocus) ? 0.12 : 1, transition: 'opacity 200ms' }}>
             <path
               d={path}
               stroke={color}
-              strokeOpacity={trail || hoverEdge === i || onImpactPath ? 1 : 0.45}
-              strokeWidth={trail || hoverEdge === i ? 3 : 1.5}
+              strokeOpacity={trail || hoverEdge === i || onImpactPath || touchesFocus ? 1 : 0.45}
+              strokeWidth={trail || hoverEdge === i || touchesFocus ? 2.5 : 1.5}
               fill="none"
               markerEnd={`url(#${preview ? 'preview-arrow' : 'graph-arrow'})`}
               style={{ filter: trail ? 'drop-shadow(0 0 7px #22d3ee)' : undefined }}
@@ -106,7 +109,7 @@ export function EdgeLayer({
                 }
               }}
             />
-            {(view === 'Data Flow' || hoverEdge === i) && (
+            {(view === 'Data Flow' || hoverEdge === i || touchesFocus) && (
               <g className="pointer-events-none">
                 <rect x={(x1 + x2) / 2 - 67} y={(y1 + y2) / 2 - 11} width="134" height="22" rx="7" fill="var(--atlas-bg)" />
                 <text x={(x1 + x2) / 2} y={(y1 + y2) / 2 + 4} textAnchor="middle" fill="var(--atlas-body)" fontSize="12" fontFamily="monospace">

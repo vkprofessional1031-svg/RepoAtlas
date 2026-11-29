@@ -20,7 +20,7 @@ export default function App() {
     const el = canvasRef.current;
     if (!el) return;
     const observer = new ResizeObserver(([entry]) => {
-      s.setZoom(Math.min(0.9, (entry.contentRect.width - 24) / 790, (entry.contentRect.height - 90) / 750));
+      s.setZoom(Math.min(0.9, (entry.contentRect.width - 24) / 790, (entry.contentRect.height - 190) / 750));
       s.setPan({ x: 0, y: 0 });
     });
     observer.observe(el);
@@ -69,7 +69,7 @@ export default function App() {
       s.setEdgeDetail(null);
       const el = canvasRef.current;
       const n = { ...target, ...(s.positions[target.id] || {}) };
-      if (el) s.setPan({ x: -(n.x + 115 - 395) * s.zoom, y: el.clientHeight / 2 - 64 - (n.y + 75) * s.zoom });
+      if (el) s.setPan({ x: -(n.x + 115 - 395) * s.zoom, y: el.clientHeight / 2 - 64 - (n.y + 52) * s.zoom });
       s.setPulse({ id: target.id, key: Date.now() });
     }
     if (c.file) {
@@ -147,39 +147,47 @@ export default function App() {
         </filter>
         <rect width="100%" height="100%" filter="url(#noise)" />
       </svg>
-      <header className="relative z-20 flex h-16 shrink-0 items-center justify-between gap-4 border-b border-white/[0.07] light:border-slate-900/10 px-5 lg:px-7">
-        <div className="flex min-w-0 items-center gap-6">
-          <button onClick={() => s.setScreen('landing')} className="flex min-h-11 items-center gap-2.5 text-xl font-semibold tracking-tight focus-visible:ring-2 focus-visible:ring-cyan-300">
-            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-200 to-violet-400 text-slate-950 shadow-[0_0_25px_#8b5cf630]">
-              <Icon name="map" className="h-6 w-6" />
+      <header className="relative z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-white/[0.07] light:border-slate-900/10 px-4 lg:px-6">
+        <div className="flex min-w-0 items-center gap-3">
+          <button onClick={() => s.setScreen('landing')} className="flex min-h-10 items-center gap-2 text-lg font-semibold tracking-tight focus-visible:ring-2 focus-visible:ring-cyan-300">
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-cyan-200 to-violet-400 text-slate-950">
+              <Icon name="map" className="h-5 w-5" />
             </span>
             RepoAtlas
-            <span className="ml-1 rounded-md border border-violet-300/20 bg-violet-400/10 px-1.5 py-0.5 text-xs font-normal tracking-normal text-violet-200 light:text-violet-800">BETA</span>
           </button>
+          {s.screen === 'workspace' && s.mapped && (
+            <>
+              <span className="text-[var(--atlas-muted)]">/</span>
+              <span className="truncate font-medium">{s.repoName.split('/')[1] || s.repoName}</span>
+              <span className="hidden truncate text-xs text-[var(--atlas-muted)] sm:inline">
+                {s.nodes.length} parts · {totalFiles} files
+              </span>
+            </>
+          )}
         </div>
-        <div className="flex items-center gap-2 md:gap-4">
-          <button aria-label={s.light ? 'Switch to dark theme' : 'Switch to light theme'} aria-pressed={s.light} onClick={() => s.setLight(v => !v)} className={`${button} flex items-center gap-2 border border-white/15 light:border-slate-900/10`}>
+        <div className="flex items-center gap-1.5">
+          {s.screen === 'workspace' && s.mapped && (
+            <>
+              <button className={button} aria-label="Show files" aria-pressed={s.sidebar} title="Files" onClick={() => s.setSidebar(v => !v)}>
+                <Icon name="folder" />
+              </button>
+              <button className={`${button} flex items-center gap-2 text-[var(--atlas-muted)]`} aria-label="Search" title="Search (⌘K)" onClick={() => s.setCommand(true)}>
+                <Icon name="search" />
+                <kbd className="hidden rounded border border-white/15 light:border-slate-900/10 px-1.5 font-sans text-xs md:inline">⌘K</kbd>
+              </button>
+            </>
+          )}
+          <button aria-label={s.light ? 'Switch to dark theme' : 'Switch to light theme'} title="Theme" onClick={() => s.setLight(v => !v)} className={button}>
             <Icon name={s.light ? 'moon' : 'sun'} />
-            <span className="hidden md:inline">{s.light ? 'Dark' : 'Light'}</span>
           </button>
-          <button className={`${button} hidden md:block`} onClick={resetWorkspace}>New workspace</button>
           {s.screen === 'workspace' ? (
-            <>
-              <button className={`${button} hidden items-center gap-3 border border-white/10 light:border-slate-900/10 text-[var(--atlas-muted)] md:flex`} onClick={() => s.setCommand(true)}>
-                <Icon name="search" />Search anything…<kbd className="ml-8 rounded border border-white/15 light:border-slate-900/10 px-1.5 font-sans text-xs">⌘ K</kbd>
-              </button>
-              <button onClick={() => s.setModal('Share workspace')} className={`${button} hidden items-center gap-2 border border-white/15 light:border-slate-900/10 md:flex`}>
-                <Icon name="plus" />Share
-              </button>
-              <span className="flex h-9 w-9 items-center justify-center rounded-full border border-violet-300/30 bg-violet-400/20 text-sm text-violet-100 light:text-violet-800">JD</span>
-            </>
+            <button className={`${button} border border-white/15 light:border-slate-900/10`} onClick={resetWorkspace}>
+              New repo
+            </button>
           ) : (
-            <>
-              <button className={button} onClick={() => s.setModal('Documentation')}>Docs</button>
-              <button className={button} onClick={() => s.setModal('Pricing')}>Pricing</button>
-              <button className={button} onClick={() => window.open('https://github.com', '_blank', 'noopener,noreferrer')}>GitHub</button>
-              <button className={`${button} border border-white/15 light:border-slate-900/10`} onClick={() => s.setModal('Sign in')}>Sign in</button>
-            </>
+            <a className={`${button} flex items-center`} href="https://github.com/vkprofessional1031-svg/RepoAtlas" target="_blank" rel="noopener noreferrer">
+              GitHub
+            </a>
           )}
         </div>
       </header>
@@ -272,7 +280,7 @@ export default function App() {
       )}
 
       {s.toast && (
-        <div role="status" className={`${contentGlass} fixed bottom-6 left-1/2 z-[70] flex w-max max-w-[92vw] -translate-x-1/2 items-center gap-3 rounded-2xl px-5 py-4 text-sm shadow-2xl`}>
+        <div role="status" className={`${contentGlass} fixed top-16 left-1/2 z-[70] flex w-max max-w-[92vw] -translate-x-1/2 items-center gap-3 rounded-2xl px-5 py-4 text-sm shadow-2xl`}>
           <Icon name="check" className="h-5 w-5 text-emerald-300 light:text-emerald-800" />
           <span>{s.toast}</span>
         </div>

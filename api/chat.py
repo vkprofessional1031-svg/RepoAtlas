@@ -270,8 +270,9 @@ def retrieve_top_chunks(
                         if flow:
                             top = max((sc for _, sc in selected), default=0.7)
                             for hub in hub_chunks(db, repo_id, edges):
-                                if not any(_contains(sel, hub) for sel, _ in selected):
-                                    selected.insert(0, (hub, round(top + 0.01, 4)))
+                                hub._is_hub = True  # transient marker for the prompt (not stored)
+                                selected = [(sel, sc) for sel, sc in selected if not _contains(hub, sel)]
+                                selected.insert(0, (hub, round(top + 0.01, 4)))
                         selected = add_edge_definition_chunks(
                             db, repo_id, selected, edges, max_extra=6 if flow else 4, one_hop=flow
                         )
@@ -566,8 +567,15 @@ def build_rag_prompt(
     for idx, (ch, score) in enumerate(retrieved_chunks, start=1):
         body = numbered_excerpt(ch.content, ch.start_line, terms, cap)
         comp_name = comp_by_id[ch.component_id].name if ch.component_id in comp_by_id else ch.component_id
+        hub_tag = (
+            "MAIN FLOW FUNCTION — walk through its calls in order, line by line. "
+            if getattr(ch, "_is_hub", False)
+            else ""
+        )
+        if hub_tag:
+            body = numbered_excerpt(ch.content, ch.start_line, terms, MAX_CHUNK_CHARS)  # never trim the main flow
         chunk_blocks.append(
-            f"--- CHUNK {idx}: [{ch.file_path}:{ch.start_line}-{ch.end_line}] "
+            f"--- {hub_tag}CHUNK {idx}: [{ch.file_path}:{ch.start_line}-{ch.end_line}] "
             f"(symbol=`{ch.symbol_name}`, type={ch.chunk_type}, component=`{comp_name}` / {ch.component_id}, similarity={score}) ---\n"
             f"{body}"
         )
@@ -597,7 +605,13 @@ def build_rag_prompt(
         + f"\n\n=== RETRIEVED CODE CHUNKS (TOP {len(retrieved_chunks)}) ===\n"
         + "\n\n".join(chunk_blocks)
         + f"\n\n=== USER QUESTION ===\n{question}\n\n"
-        "Provide a clear, code-grounded answer citing every claim with [file:line]."
+        + (
+            "This is a FLOW question. If a MAIN FLOW FUNCTION chunk is present, explain the flow by walking through "
+            "that function from top to bottom: list each call in the order it happens with its [file:line], and call out "
+            "loops, retries and if/else branches. Do not list import statements as steps.\n"
+            if is_flow_question(question) else ""
+        )
+        + "Provide a clear, code-grounded answer citing every claim with [file:line]."
     )
 
     return system_prompt, user_context_prompt

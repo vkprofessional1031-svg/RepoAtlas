@@ -88,6 +88,19 @@ export function GraphCanvas({
   const renderConnections = preview ? SAMPLE_CONNECTIONS : connections;
   const renderPayloads = preview ? SAMPLE_PAYLOADS : payloads;
 
+  // Hover focus: the hovered node + its direct neighbours stay bright, everything else fades.
+  const focusIds: Set<string> | null = (() => {
+    if (!hoverNode || impact) return null;
+    const ids = new Set<string>([hoverNode]);
+    renderConnections.forEach(([a, b]) => {
+      const from = renderNodes[a]?.id;
+      const to = renderNodes[b]?.id;
+      if (from === hoverNode && to) ids.add(to);
+      if (to === hoverNode && from) ids.add(from);
+    });
+    return ids;
+  })();
+
   const edgeMid = edgeDetail === null || !connections[edgeDetail] ? null : edgePoints(positioned[connections[edgeDetail][0]], positioned[connections[edgeDetail][1]]);
   const anchorX = edgeMid ? canvasWidth / 2 + (edgeMid.mx - 395) * zoom + pan.x : 0;
   const anchorY = edgeMid ? 64 + edgeMid.my * zoom + pan.y : 0;
@@ -116,6 +129,7 @@ export function GraphCanvas({
           light={light}
           riskColor={riskColor}
           view={view}
+          focusNode={focusIds ? hoverNode : null}
         />
         {renderNodes.map(n => (
           <NodeCard
@@ -140,6 +154,7 @@ export function GraphCanvas({
             pulse={pulse}
             topFiles={topFiles}
             nodeDragRef={nodeDragRef}
+            dimmed={!!focusIds && !focusIds.has(n.id)}
           />
         ))}
       </div>

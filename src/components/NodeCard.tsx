@@ -1,6 +1,6 @@
 import React from 'react';
 import { GraphNode, historyDiffs } from '../data/sample';
-import { nodeSubtext } from '../lib/layout';
+import { NODE_H, plainRole } from '../lib/layout';
 import { glass } from '../styles/tokens';
 import { Icon } from './Icon';
 
@@ -25,6 +25,7 @@ interface NodeCardProps {
   pulse: { id: string; key: number } | null;
   topFiles: (id: string) => string[];
   nodeDragRef: React.MutableRefObject<{ id: string; x: number; y: number; originX: number; originY: number; moved: boolean } | null>;
+  dimmed?: boolean;
 }
 
 export function NodeCard({
@@ -48,14 +49,14 @@ export function NodeCard({
   pulse,
   topFiles,
   nodeDragRef,
+  dimmed = false,
 }: NodeCardProps) {
   const diff = historyDiffs[commit]?.[n.id];
   const diffColor = diff === 'added' ? '#34d399' : diff === 'changed' ? '#fbbf24' : '#f87171';
   const nodeLang = n.language || (n.id === 'db' ? 'SQL' : 'TypeScript');
-  const subline = nodeSubtext(n);
-  const countLabel = n.inferred
-    ? `${n.evidence?.length || n.files} evidence`
-    : `${n.files} ${n.files === 1 ? 'file' : 'files'}`;
+  const meta = n.inferred
+    ? `External · ${n.language || 'service'}`
+    : `${n.files} ${n.files === 1 ? 'file' : 'files'} · ${nodeLang}`;
 
   return (
     <button
@@ -104,7 +105,9 @@ export function NodeCard({
       style={{
         left: n.x,
         top: n.y,
-        opacity: impact && distances[n.id] === undefined ? 0.25 : diff === 'removed' ? 0.35 : 1,
+        height: NODE_H,
+        opacity: impact && distances[n.id] === undefined ? 0.25 : diff === 'removed' ? 0.35 : dimmed ? 0.3 : 1,
+        transition: 'opacity 200ms, transform 200ms',
         borderColor: pending && ['api', 'redis'].includes(n.id) ? '#22d3ee' : impact ? riskColor(n.id) : diff ? diffColor : undefined,
         borderStyle: diff === 'added' ? 'dashed' : undefined,
         boxShadow:
@@ -127,31 +130,16 @@ export function NodeCard({
           {diff === 'added' ? 'NEW' : diff.toUpperCase()}
         </span>
       )}
-      <div className="mb-3 flex items-center gap-3">
-        <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-current/15 bg-current/5" style={{ color: light ? '#5459a8' : n.color }}>
+      <div className="flex items-center gap-3">
+        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-current/15 bg-current/5" style={{ color: light ? '#5459a8' : n.color }}>
           <Icon name={n.icon} className="h-5 w-5" />
         </span>
         <div className="min-w-0">
-          <p className="truncate text-[12px] tracking-[.12em] text-[var(--atlas-muted)]">{n.label}</p>
-          <h3 className="mt-1 truncate text-sm font-medium text-[var(--atlas-text)]">{n.name}</h3>
+          <h3 className="truncate text-[15px] font-semibold text-[var(--atlas-text)]">{n.name}</h3>
+          <p className="truncate text-xs text-[var(--atlas-muted)]">{plainRole(n)}</p>
         </div>
-        <span className="ml-auto h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-300" />
       </div>
-      <p className="truncate font-mono text-xs text-[var(--atlas-muted)]">{subline}</p>
-      <div className="mt-3 flex items-center justify-between border-t border-white/[0.07] light:border-slate-900/10 pt-2.5 text-xs text-[var(--atlas-muted)]">
-        <span>{countLabel}</span>
-        <span className="flex items-center gap-1.5">
-          <span className={`h-1.5 w-1.5 rounded-full ${nodeLang === 'SQL' ? 'bg-sky-300' : nodeLang === 'Python' ? 'bg-cyan-300' : 'bg-indigo-300'}`} />
-          {nodeLang}
-        </span>
-      </div>
-      {hoverNode === n.id && !nodeDragRef.current && (
-        <span role="tooltip" className={`${glass} pointer-events-none absolute bottom-full left-0 z-40 mb-3 block w-64 rounded-xl p-3 font-mono text-xs leading-6 text-[var(--atlas-text)]`}>
-          <span className="block text-cyan-200 light:text-cyan-800">{subline}</span>
-          {n.inferred ? 'Evidence: ' : n.grouped ? 'Grouped: ' : 'Top files: '}
-          {(n.topFiles || topFiles(n.id)).join(', ')}
-        </span>
-      )}
+      <p className="mt-4 border-t border-white/[0.07] pt-2.5 text-xs text-[var(--atlas-muted)] light:border-slate-900/10">{meta}</p>
     </button>
   );
 }

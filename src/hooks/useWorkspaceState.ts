@@ -13,8 +13,8 @@ export function useWorkspaceState() {
   const [fileContentModal, setFileContentModal] = useState<FileModalState | null>(null);
   const [view, setView] = useState('System');
   const [mode, setMode] = useState('Explore');
-  const [sidebar, setSidebar] = useState(true);
-  const [chatOpen, setChatOpen] = useState(true);
+  const [sidebar, setSidebar] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [command, setCommand] = useState(false);
   const [modal, setModal] = useState<string | null>(null);
