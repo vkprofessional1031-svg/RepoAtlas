@@ -583,7 +583,8 @@ def build_rag_prompt(
         "5. For 'what depends on X' questions, list EVERY component that has a dependency edge into X, using the edge evidence.\n"
         "6. For flows, follow the request from the UI through API routes and services down to the data layer, naming each hop.\n"
         "7. Name the key calls in the code you cite (e.g. `db.user.findFirst(...)`, `stripe.checkout.sessions.create(...)`), not just the file.\n"
-        "8. Describe steps in the order they appear in the code shown. Never invent a call or step that is not in the provided code."
+        "8. Describe steps in the order they appear in the code shown. Never invent a call or step that is not in the provided code.\n"
+        "9. If the question is about something this repository does not implement, say so in one sentence and suggest what the code does cover. Never answer with generic advice that is not about this code."
     )
 
     user_context_prompt = (
