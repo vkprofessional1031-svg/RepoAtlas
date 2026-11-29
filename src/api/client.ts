@@ -177,7 +177,28 @@ async function apiFetch<T>(endpoint: string, options?: RequestInit): Promise<T> 
   return response.json() as Promise<T>;
 }
 
+export interface OnboardingTourStop {
+  step: number;
+  node_id: string;
+  title: string;
+  explanation: string;
+  files: string[];
+}
+
+export interface OnboardingData {
+  overview: string;
+  tour: OnboardingTourStop[];
+  setup: { command: string; why: string; source_file: string }[];
+  read_first: { path: string; reason: string }[];
+  glossary: { term: string; meaning: string }[];
+  generated_with_llm: boolean;
+}
+
 export const apiClient = {
+  getOnboarding(repoId: string) {
+    return apiFetch<OnboardingData>(`/repos/${encodeURIComponent(repoId)}/onboarding`);
+  },
+
   createRepo(url: string) {
     return apiFetch<{ repo_id: string; name: string; url: string }>('/repos', {
       method: 'POST',

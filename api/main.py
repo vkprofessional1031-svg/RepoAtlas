@@ -13,6 +13,7 @@ from rq import Queue
 from sqlalchemy.orm import Session
 
 from api.chat import retrieve_top_chunks, stream_repo_chat
+from api.onboarding import get_or_build_onboarding
 from api.db import get_db, init_db
 from api.embeddings import embed_texts, get_embedding_config
 from api.models import Repository, RepoComponent, RepoChunk, RepoEdge, RepoFile
@@ -334,6 +335,17 @@ def search_repo_chunks(
             for chunk, dist in rows
         ],
     }
+
+
+@app.get("/repos/{repo_id}/onboarding")
+def get_onboarding(repo_id: str, refresh: bool = False, db: Session = Depends(get_db)):
+    """Guided tour + first-day checklist for someone new to the repo (built once, then cached)."""
+    repo = db.query(Repository).filter(Repository.id == repo_id).first()
+    if not repo:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Repository not found."})
+    if repo.stage != "done":
+        raise HTTPException(status_code=409, detail={"code": "not_ready", "message": "Repository is still being mapped."})
+    return get_or_build_onboarding(db, repo, refresh=refresh)
 
 
 @app.post("/repos/{repo_id}/chat")

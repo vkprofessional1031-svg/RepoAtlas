@@ -10,6 +10,8 @@ import { DatabaseDiagram } from './Diagrams';
 import { FirstRunGuide } from './FirstRunGuide';
 import { ImpactPanel } from './ImpactPanel';
 import { WorkspaceSidebar } from './WorkspaceSidebar';
+import { StartHerePanel } from './StartHerePanel';
+import { TourCard } from './TourCard';
 import { ZoomControls } from './ZoomControls';
 
 interface WorkspaceViewProps {
@@ -24,16 +26,39 @@ interface WorkspaceViewProps {
   positioned: ReturnType<typeof useWorkspaceState>['nodes'];
   onSelectCitation: (citation: ChatCitation) => void;
   renderMap: (preview?: boolean) => React.ReactNode;
+  focusNode: (id: string) => void;
 }
 
-export function WorkspaceView({ s, canvasRef, connections, active, totalFiles, impact, affected, riskColor, onSelectCitation, renderMap }: WorkspaceViewProps) {
+export function WorkspaceView({ s, canvasRef, active, totalFiles, impact, affected, riskColor, onSelectCitation, renderMap, focusNode }: WorkspaceViewProps) {
   const drag = useRef<{ x: number; y: number } | null>(null);
   const hasDb = (s.dbTables?.length || 0) > 0;
   const showingDb = hasDb && s.view === 'Database';
+  const touring = s.tourStep !== null && !!s.onboarding && s.onboarding.tour.length > 0;
+
+  function startTour() {
+    s.setStartHere(false);
+    s.setChatOpen(false);
+    s.setDetail(false);
+    s.setMode('Explore');
+    s.setView('System');
+    s.setTourStep(0);
+  }
 
   return (
     <div className="relative flex min-h-0 flex-1">
-      {s.sidebar && (
+      {s.startHere && (
+        <StartHerePanel
+          repoName={s.repoName}
+          data={s.onboarding}
+          loading={s.onboardingLoading}
+          error={s.onboardingError}
+          load={s.loadOnboarding}
+          close={() => s.setStartHere(false)}
+          startTour={startTour}
+          openFilePreview={s.openFilePreview}
+        />
+      )}
+      {s.sidebar && !s.startHere && (
         <WorkspaceSidebar
           totalFiles={totalFiles}
           search={s.search}
@@ -102,7 +127,7 @@ export function WorkspaceView({ s, canvasRef, connections, active, totalFiles, i
 
         {impact && <ImpactPanel active={active} nodes={s.nodes} affected={affected} topFiles={s.topFiles} riskColor={riskColor} setMode={s.setMode} />}
 
-        {s.detail && active && (
+        {s.detail && active && !touring && (
           <DetailDrawer
             active={active}
             repoName={s.repoName}
@@ -129,7 +154,23 @@ export function WorkspaceView({ s, canvasRef, connections, active, totalFiles, i
           />
         )}
 
-        {!s.chatOpen && !s.detail && !impact && <AskBar suggestions={suggestedQuestions(s.nodes)} ask={s.ask} thinking={s.thinking} />}
+        {touring && s.onboarding && (
+          <TourCard
+            stops={s.onboarding.tour}
+            step={s.tourStep as number}
+            setStep={s.setTourStep}
+            nodeName={id => s.nodes.find(n => n.id === id)?.name || id}
+            focusNode={focusNode}
+            openFilePreview={s.openFilePreview}
+            onFinish={() => {
+              s.setTourStep(null);
+              s.setStartHere(true);
+              s.notify('Tour complete! Your first-day checklist is on the left.');
+            }}
+          />
+        )}
+
+        {!touring && !s.chatOpen && !s.detail && !impact && <AskBar suggestions={suggestedQuestions(s.nodes)} ask={s.ask} thinking={s.thinking} />}
 
         {s.pending && (
           <div className={`${contentGlass} absolute bottom-28 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-2xl px-3 py-2 text-sm`}>

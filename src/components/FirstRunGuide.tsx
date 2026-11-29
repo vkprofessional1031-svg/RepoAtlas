@@ -4,7 +4,7 @@ import { button, contentGlass, primary } from '../styles/tokens';
 const STEPS = [
   { title: 'This is a map of the code', text: 'Each box is one part of the project. Arrows show which part uses which.' },
   { title: 'Hover or click a box', text: 'Hover to light up its connections. Click to get a plain-English summary and its key files.' },
-  { title: 'Ask anything', text: 'Type a question at the bottom. Answers point to the exact lines of code.' },
+  { title: 'New to this project?', text: 'Press "Start here" (top right) for a guided tour and a first-day checklist. Or ask anything at the bottom.' },
 ];
 const KEY = 'repoatlas.guide.done';
 

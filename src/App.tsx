@@ -10,7 +10,7 @@ import { ReviewChangeModal } from './components/ReviewChangeModal';
 import { WorkspaceView } from './components/WorkspaceView';
 import { useWorkspaceState } from './hooks/useWorkspaceState';
 import { nodeSubtext } from './lib/layout';
-import { button, contentGlass, themeVars } from './styles/tokens';
+import { button, contentGlass, primary, themeVars } from './styles/tokens';
 
 export default function App() {
   const s = useWorkspaceState();
@@ -77,6 +77,17 @@ export default function App() {
     }
   }
 
+  // Center the map on a component and highlight it (used by the guided tour).
+  function focusNode(id: string) {
+    const target = s.nodes.find(item => item.id === id);
+    if (!target) return;
+    const el = canvasRef.current;
+    const n = { ...target, ...(s.positions[target.id] || {}) };
+    if (el) s.setPan({ x: -(n.x + 115 - 395) * s.zoom, y: el.clientHeight / 2 - 120 - (n.y + 52) * s.zoom });
+    s.setSelected(target.id);
+    s.setPulse({ id: target.id, key: Date.now() });
+  }
+
   function resetWorkspace() {
     s.setMapped(false);
     s.setRepo('');
@@ -127,6 +138,7 @@ export default function App() {
       topFiles={s.topFiles}
       canvasWidth={canvasWidth}
       canvasHeight={canvasHeight}
+      tourNode={s.tourStep !== null && s.onboarding ? s.onboarding.tour[s.tourStep]?.node_id ?? null : null}
     />
   );
 
@@ -168,6 +180,19 @@ export default function App() {
         <div className="flex items-center gap-1.5">
           {s.screen === 'workspace' && s.mapped && (
             <>
+              {s.activeRepoId && (
+                <button
+                  className={`${primary} mr-1 flex items-center gap-2 px-3.5`}
+                  aria-pressed={s.startHere}
+                  onClick={() => {
+                    s.setTourStep(null);
+                    s.setStartHere(v => !v);
+                  }}
+                >
+                  <Icon name="map" />
+                  Start here
+                </button>
+              )}
               <button className={button} aria-label="Show files" aria-pressed={s.sidebar} title="Files" onClick={() => s.setSidebar(v => !v)}>
                 <Icon name="folder" />
               </button>
@@ -224,6 +249,7 @@ export default function App() {
           positioned={positioned}
           onSelectCitation={handleSelectCitation}
           renderMap={renderMap}
+          focusNode={focusNode}
         />
       )}
 

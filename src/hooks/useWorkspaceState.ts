@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { apiClient, ChatCitation } from '../api/client';
+import { apiClient, ChatCitation, OnboardingData } from '../api/client';
 import { FileModalState } from '../components/ReviewChangeModal';
 import { Message } from '../data/sample';
 import { nodeSubtext } from '../lib/layout';
@@ -32,6 +32,12 @@ export function useWorkspaceState() {
   const [loginStep, setLoginStep] = useState(0);
   const [trailNodeIds, setTrailNodeIds] = useState<string[]>([]);
   const [trailEdgeIndices, setTrailEdgeIndices] = useState<number[]>([]);
+  // Onboarding Mode
+  const [startHere, setStartHere] = useState(false);
+  const [onboarding, setOnboarding] = useState<OnboardingData | null>(null);
+  const [onboardingLoading, setOnboardingLoading] = useState(false);
+  const [onboardingError, setOnboardingError] = useState('');
+  const [tourStep, setTourStep] = useState<number | null>(null);
 
   const notify = (text: string) => {
     setToast(text);
@@ -47,8 +53,25 @@ export function useWorkspaceState() {
     return id === 'db' ? ['schema.sql', 'migrations.sql'] : id === 'auth' ? ['login.ts', 'session.ts'] : ['index.ts', 'handlers.ts'];
   };
 
+  async function loadOnboarding() {
+    if (onboarding || onboardingLoading || !indexing.activeRepoId) return;
+    setOnboardingLoading(true);
+    setOnboardingError('');
+    try {
+      setOnboarding(await apiClient.getOnboarding(indexing.activeRepoId));
+    } catch (err) {
+      setOnboardingError(err instanceof Error ? err.message : 'Could not prepare the onboarding guide.');
+    } finally {
+      setOnboardingLoading(false);
+    }
+  }
+
   // Opening a different repository starts with a clean workspace.
   useEffect(() => {
+    setOnboarding(null);
+    setOnboardingError('');
+    setTourStep(null);
+    setStartHere(false);
     setPending(false);
     setMode('Explore');
     setMessages([]);
@@ -243,6 +266,9 @@ export function useWorkspaceState() {
     screen, setScreen,
     light, setLight,
     pending, setPending,
+    startHere, setStartHere,
+    onboarding, onboardingLoading, onboardingError, loadOnboarding,
+    tourStep, setTourStep,
     pulse, setPulse,
     fileContentModal, setFileContentModal,
     view, setView,

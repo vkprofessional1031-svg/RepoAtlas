@@ -46,6 +46,7 @@ interface GraphCanvasProps {
   topFiles: (id: string) => string[];
   canvasWidth: number;
   canvasHeight: number;
+  tourNode?: string | null;
 }
 
 export function GraphCanvas({
@@ -82,6 +83,7 @@ export function GraphCanvas({
   topFiles,
   canvasWidth,
   canvasHeight,
+  tourNode = null,
 }: GraphCanvasProps) {
   const nodeDragRef = useRef<{ id: string; x: number; y: number; originX: number; originY: number; moved: boolean } | null>(null);
   const renderNodes = preview ? SAMPLE_NODES : positioned;
@@ -89,14 +91,16 @@ export function GraphCanvas({
   const renderPayloads = preview ? SAMPLE_PAYLOADS : payloads;
 
   // Hover focus: the hovered node + its direct neighbours stay bright, everything else fades.
+  // During the guided tour the current stop is focused the same way.
+  const focusId = hoverNode || tourNode;
   const focusIds: Set<string> | null = (() => {
-    if (!hoverNode || impact) return null;
-    const ids = new Set<string>([hoverNode]);
+    if (!focusId || impact) return null;
+    const ids = new Set<string>([focusId]);
     renderConnections.forEach(([a, b]) => {
       const from = renderNodes[a]?.id;
       const to = renderNodes[b]?.id;
-      if (from === hoverNode && to) ids.add(to);
-      if (to === hoverNode && from) ids.add(from);
+      if (from === focusId && to) ids.add(to);
+      if (to === focusId && from) ids.add(from);
     });
     return ids;
   })();
@@ -129,7 +133,7 @@ export function GraphCanvas({
           light={light}
           riskColor={riskColor}
           view={view}
-          focusNode={focusIds ? hoverNode : null}
+          focusNode={focusIds ? focusId : null}
         />
         {renderNodes.map(n => (
           <NodeCard
