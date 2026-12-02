@@ -1,6 +1,6 @@
 // Dev: same-origin requests go through the Vite proxy (see vite.config.ts).
-// Production: set VITE_API_URL to the deployed API.
-const API_BASE_URL = import.meta.env.DEV ? '' : (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/+$/, '') || 'http://localhost:8000';
+// Production: the API is served from the same site (Vercel), unless VITE_API_URL points elsewhere.
+const API_BASE_URL = import.meta.env.DEV ? '' : (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/+$/, '') || '';
 
 export type IndexingStage = 'cloning' | 'parsing' | 'graphing' | 'embedding' | 'skipped' | 'done' | 'error';
 
