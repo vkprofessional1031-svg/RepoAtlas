@@ -11,4 +11,10 @@ export default defineConfig({
       '@': path.resolve(import.meta.dirname, './src'),
     },
   },
+  // In development the app calls the API through Vite (same origin), so no CORS setup is needed.
+  server: {
+    proxy: {
+      '/repos': { target: process.env.API_PROXY_TARGET || 'http://localhost:8000', changeOrigin: true },
+    },
+  },
 })
