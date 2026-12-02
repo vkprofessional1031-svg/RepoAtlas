@@ -85,9 +85,12 @@ def _download_tarball(owner_repo: str, branch: str, dest: Path) -> Optional[str]
     archive = dest.parent / "repo.tar.gz"
     try:
         with httpx.Client(timeout=120.0, follow_redirects=True) as client:
-            with client.stream("GET", f"https://api.github.com/repos/{owner_repo}/tarball/{branch or 'HEAD'}", headers=headers) as resp:
+            # No ref = the default branch. (The branch name may be a guess if the metadata call was rate-limited.)
+            with client.stream("GET", f"https://api.github.com/repos/{owner_repo}/tarball", headers=headers) as resp:
                 if resp.status_code == 404:
                     return "Repository is private or does not exist on GitHub."
+                if resp.status_code in (403, 429):
+                    return "GitHub rate limit reached. Set GITHUB_TOKEN on the server, or try again later."
                 if resp.status_code != 200:
                     return f"Failed to download repository (HTTP {resp.status_code})."
                 size = 0
@@ -178,7 +181,7 @@ def process_repository_job(repo_id: str):
             # Serverless hosts (e.g. Vercel) have no git: download the source archive instead.
             err = _download_tarball(repo.name, repo.branch, temp_dir / "repo")
             if err:
-                code = "private_repo" if "private" in err.lower() else "invalid_url"
+                code = "private_repo" if "private" in err.lower() else ("rate_limited" if "rate limit" in err.lower() else "invalid_url")
                 _update_repo_status(db, repo, "error", 0, err, error_code=code)
                 return
         else:
