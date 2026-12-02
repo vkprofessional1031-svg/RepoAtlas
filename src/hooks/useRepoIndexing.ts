@@ -74,7 +74,18 @@ export function useRepoIndexing(notify: (msg: string) => void, setScreen: (s: st
       const created = await apiClient.createRepo(urlToMap);
       if (created.start_indexing) {
         // Not awaited: progress comes from status polling. Errors are reported through the status too.
-        apiClient.startIndexing(created.repo_id).catch(() => undefined);
+        // The map is ready first; then search vectors are built in short rounds (chat works meanwhile).
+        void (async () => {
+          try {
+            const res = await apiClient.startIndexing(created.repo_id);
+            let remaining = res.embedding?.remaining ?? 0;
+            for (let round = 0; remaining !== 0 && round < 10; round++) {
+              remaining = (await apiClient.continueEmbedding(created.repo_id)).remaining;
+            }
+          } catch {
+            /* status polling shows indexing errors */
+          }
+        })();
       }
       setActiveRepoId(created.repo_id);
       setActiveRepoName(created.name);

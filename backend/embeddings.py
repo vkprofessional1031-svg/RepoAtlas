@@ -142,10 +142,12 @@ def embed_texts(texts: List[str], input_type: str = "document") -> Tuple[Optiona
     results: List[List[float]] = []
     detected_dim: int = cfg["dimension"]
     batch_size = int(os.getenv("EMBEDDING_BATCH_SIZE", "64"))
+    # Fewer characters per chunk = fewer tokens (free tiers limit tokens per minute).
+    max_chars = int(os.getenv("EMBEDDING_MAX_CHARS", "6000"))
 
     with httpx.Client(timeout=60.0) as client:
         for i in range(0, len(prefixed_texts), batch_size):
-            batch = [t[:6000] if t else " " for t in prefixed_texts[i : i + batch_size]]
+            batch = [t[:max_chars] if t else " " for t in prefixed_texts[i : i + batch_size]]
             if provider == "ollama":
                 resp = client.post(
                     f"{ollama_url}/api/embed",

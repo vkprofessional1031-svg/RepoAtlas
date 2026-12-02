@@ -16,7 +16,8 @@ from backend.onboarding import get_or_build_onboarding
 from backend.db import get_db, init_db
 from backend.embeddings import embed_texts, get_embedding_config
 from backend.models import Repository, RepoComponent, RepoChunk, RepoEdge, RepoFile
-from backend.worker import process_repository_job
+import time
+from backend.worker import embed_pending_chunks, process_repository_job
 
 load_dotenv()
 
@@ -167,8 +168,17 @@ def run_index(repo_id: str, db: Session = Depends(get_db)):
         # Already started or finished: don't run the same job twice.
         return {"repo_id": repo.id, "stage": repo.stage}
     db.close()
+    started = time.monotonic()
     process_repository_job(repo_id)
-    return {"repo_id": repo_id, "stage": "finished"}
+    # Use the rest of this request (Vercel allows 300s) to start building search vectors.
+    emb = embed_pending_chunks(repo_id, time_budget_s=max(0.0, 240.0 - (time.monotonic() - started)))
+    return {"repo_id": repo_id, "stage": "finished", "embedding": emb}
+
+
+@app.post("/repos/{repo_id}/embed")
+def run_embed(repo_id: str):
+    """Continue building search vectors (serverless mode). The app calls this until remaining == 0."""
+    return embed_pending_chunks(repo_id, time_budget_s=240.0)
 
 
 @app.get("/repos/{repo_id}/status")

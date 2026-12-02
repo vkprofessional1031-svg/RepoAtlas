@@ -210,7 +210,15 @@ export const apiClient = {
 
   // Serverless hosting: indexing runs inside this long request while the app polls /status.
   startIndexing(repoId: string) {
-    return apiFetch<{ repo_id: string; stage: string }>(`/repos/${encodeURIComponent(repoId)}/index`, {
+    return apiFetch<{ repo_id: string; stage: string; embedding?: { status: string; remaining: number } }>(
+      `/repos/${encodeURIComponent(repoId)}/index`,
+      { method: 'POST' },
+    );
+  },
+
+  // Serverless hosting: build search vectors in short rounds after the map is ready.
+  continueEmbedding(repoId: string) {
+    return apiFetch<{ status: string; remaining: number }>(`/repos/${encodeURIComponent(repoId)}/embed`, {
       method: 'POST',
     });
   },

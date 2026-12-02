@@ -16,6 +16,8 @@ from backend.embeddings import embed_texts, get_embedding_config
 load_dotenv()
 
 MAX_REPO_SIZE_MB = int(os.getenv("MAX_REPO_SIZE_MB", "200"))
+# Serverless (JOB_MODE=request): finish the map first, embed code chunks in later short runs.
+DEFER_EMBEDDINGS = os.getenv("JOB_MODE", "").strip().lower() == "request" or os.getenv("DEFER_EMBEDDINGS", "").strip() in ("1", "true")
 MAX_REPO_SIZE_BYTES = MAX_REPO_SIZE_MB * 1024 * 1024
 
 
@@ -370,7 +372,10 @@ def process_repository_job(repo_id: str):
         emb_cfg = get_embedding_config()
         chunk_vectors: Optional[List[List[float]]] = None
 
-        if emb_cfg["enabled"] and code_chunks:
+        if emb_cfg["enabled"] and code_chunks and DEFER_EMBEDDINGS:
+            # Serverless: show the map now; vectors are built afterwards by embed_pending_chunks().
+            repo.embedding_status = "pending"
+        elif emb_cfg["enabled"] and code_chunks:
             _update_repo_status(
                 db,
                 repo,
@@ -491,4 +496,60 @@ def process_repository_job(repo_id: str):
             pass
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+        db.close()
+
+
+def _chunk_text(c: RepoChunk) -> str:
+    return f"# {c.file_path}:{c.start_line}-{c.end_line} ({c.component_id})\n{c.content}"
+
+
+def embed_pending_chunks(repo_id: str, time_budget_s: float = 240.0) -> Dict[str, Any]:
+    """Embed chunks that have no vector yet, batch by batch, until done or out of time.
+    Safe to call repeatedly; each call continues where the last one stopped."""
+    import time as _time
+
+    start = _time.monotonic()
+    cfg = get_embedding_config()
+    db = SessionLocal()
+    try:
+        repo = db.query(Repository).filter(Repository.id == repo_id).first()
+        if not repo:
+            return {"status": "not_found", "remaining": 0}
+        if not cfg["enabled"]:
+            repo.embedding_status = "skipped"
+            db.commit()
+            return {"status": "skipped", "remaining": 0}
+
+        batch_size = int(os.getenv("EMBEDDING_BATCH_SIZE", "64"))
+        while _time.monotonic() - start < time_budget_s:
+            pending = (
+                db.query(RepoChunk)
+                .filter(RepoChunk.repo_id == repo_id, RepoChunk.embedding.is_(None))
+                .order_by(RepoChunk.id)
+                .limit(batch_size)
+                .all()
+            )
+            if not pending:
+                break
+            vectors, dim = embed_texts([_chunk_text(c) for c in pending])
+            if not vectors:
+                break
+            for c, v in zip(pending, vectors):
+                c.embedding = v
+            repo.embedding_dimension = dim
+            repo.embedding_status = "running"
+            db.commit()
+
+        remaining = (
+            db.query(RepoChunk)
+            .filter(RepoChunk.repo_id == repo_id, RepoChunk.embedding.is_(None))
+            .count()
+        )
+        repo.embedding_status = "done" if remaining == 0 else "pending"
+        db.commit()
+        return {"status": repo.embedding_status, "remaining": remaining}
+    except Exception as exc:
+        db.rollback()
+        return {"status": "pending", "remaining": -1, "error": str(exc)[:200]}
+    finally:
         db.close()
