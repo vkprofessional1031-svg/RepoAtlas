@@ -2,7 +2,7 @@
 
 Run:  python -m pytest api/tests/test_onboarding_unit.py -q
 """
-import api.onboarding as ob
+import backend.onboarding as ob
 
 COMPS = [
     {"id": "dashboard", "name": "Dashboard API", "label": "API", "type": "api", "path": "/dashboard", "files": 3, "key_files": [{"path": "dashboard/api.py"}]},

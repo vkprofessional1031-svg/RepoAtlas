@@ -1,4 +1,5 @@
 import os
+import time
 from typing import List, Optional, Tuple
 import httpx
 from dotenv import load_dotenv
@@ -22,7 +23,33 @@ MODEL_DIMENSIONS = {
     "voyage-3-lite": 512,
     "voyage-2": 1024,
     "voyage-large-2": 1536,
+    # Gemini (OpenAI-compatible endpoint)
+    "gemini-embedding-001": 3072,
 }
+
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+
+
+def _base_url(env_name: str) -> str:
+    """OpenAI-compatible base URL (OpenAI, Gemini, Groq, OpenRouter...)."""
+    return (os.getenv(env_name, "").strip() or OPENAI_BASE_URL).rstrip("/")
+
+
+def post_with_retry(client: httpx.Client, url: str, attempts: int = 5, **kwargs) -> httpx.Response:
+    """POST that waits and retries on rate limits (429) and temporary server errors (5xx).
+    Free API tiers hit per-minute limits often, so this keeps indexing going instead of failing."""
+    resp = None
+    for i in range(attempts):
+        resp = client.post(url, **kwargs)
+        if resp.status_code != 429 and resp.status_code < 500:
+            return resp
+        retry_after = resp.headers.get("retry-after")
+        try:
+            wait = float(retry_after) if retry_after else 0.0
+        except ValueError:
+            wait = 0.0
+        time.sleep(min(60.0, max(wait, 2.0 * (2 ** i))))
+    return resp
 
 _DETECTED_DIMENSION: Optional[int] = None
 
@@ -44,6 +71,7 @@ def get_llm_config() -> dict:
         "model": model,
         "ollama_url": ollama_url,
         "api_key": api_key,
+        "base_url": _base_url("LLM_BASE_URL"),
     }
 
 
@@ -62,13 +90,16 @@ def get_embedding_config() -> dict:
         os.getenv("EMBEDDING_API_KEY", "").strip()
         or (os.getenv("VOYAGE_API_KEY", "").strip() if provider == "voyage" else os.getenv("OPENAI_API_KEY", "").strip())
     )
-    dim = _DETECTED_DIMENSION or MODEL_DIMENSIONS.get(model, 768 if provider == "ollama" else 1536)
+    requested_dim = int(os.getenv("EMBEDDING_DIMENSIONS", "0") or 0)
+    dim = _DETECTED_DIMENSION or requested_dim or MODEL_DIMENSIONS.get(model, 768 if provider == "ollama" else 1536)
     enabled = (provider == "ollama") or bool(api_key and provider in ("openai", "voyage"))
     return {
         "provider": provider,
         "model": model,
         "ollama_url": ollama_url,
         "api_key": api_key,
+        "base_url": _base_url("EMBEDDING_BASE_URL"),
+        "requested_dimensions": requested_dim,
         "dimension": dim,
         "enabled": enabled,
     }
@@ -110,7 +141,7 @@ def embed_texts(texts: List[str], input_type: str = "document") -> Tuple[Optiona
     prefixed_texts = _apply_nomic_prefix(texts, model, input_type)
     results: List[List[float]] = []
     detected_dim: int = cfg["dimension"]
-    batch_size = 64
+    batch_size = int(os.getenv("EMBEDDING_BATCH_SIZE", "64"))
 
     with httpx.Client(timeout=60.0) as client:
         for i in range(0, len(prefixed_texts), batch_size):
@@ -127,14 +158,16 @@ def embed_texts(texts: List[str], input_type: str = "document") -> Tuple[Optiona
                     _DETECTED_DIMENSION = detected_dim
                 results.extend(embeddings)
             elif provider == "openai":
-                resp = client.post(
-                    "https://api.openai.com/v1/embeddings",
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={"input": batch, "model": model},
-                )
+                body = {"input": batch, "model": model}
+                if cfg["requested_dimensions"]:
+                    body["dimensions"] = cfg["requested_dimensions"]
+                headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+                url = f"{cfg['base_url']}/embeddings"
+                resp = post_with_retry(client, url, headers=headers, json=body)
+                if resp.status_code == 400 and "dimensions" in body:
+                    # Provider doesn't support shortened vectors: use its full size instead.
+                    body.pop("dimensions")
+                    resp = post_with_retry(client, url, headers=headers, json=body)
                 resp.raise_for_status()
                 data = resp.json().get("data", [])
                 data_sorted = sorted(data, key=lambda x: x.get("index", 0))
@@ -144,7 +177,8 @@ def embed_texts(texts: List[str], input_type: str = "document") -> Tuple[Optiona
                     _DETECTED_DIMENSION = detected_dim
                 results.extend(vecs)
             elif provider == "voyage":
-                resp = client.post(
+                resp = post_with_retry(
+                    client,
                     "https://api.voyageai.com/v1/embeddings",
                     headers={
                         "Authorization": f"Bearer {api_key}",

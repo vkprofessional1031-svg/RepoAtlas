@@ -7,8 +7,8 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple
 import httpx
 from sqlalchemy.orm import Session
 
-from api.embeddings import embed_texts, get_embedding_config, get_llm_config
-from api.models import RepoChunk, RepoComponent, RepoEdge, Repository
+from backend.embeddings import embed_texts, get_embedding_config, get_llm_config
+from backend.models import RepoChunk, RepoComponent, RepoEdge, Repository
 
 FLOW_KEYWORDS = re.compile(
     r"\b(flow|trace|journey|step[- ]by[- ]step|how\s+does\s+.*?\s+reach|request\s+path|pipeline|sequence|lifecycle|walk\s+through)\b",
@@ -27,7 +27,8 @@ logger = logging.getLogger("repoatlas.chat")
 LLM_NUM_CTX = int(os.getenv("LLM_NUM_CTX", "16384"))
 MAX_CHUNK_CHARS = 4500
 MIN_CHUNK_CHARS = 1200
-MAX_TOTAL_CHUNK_CHARS = 34000
+# Hosted free tiers have per-minute token limits, so the code budget is configurable.
+MAX_TOTAL_CHUNK_CHARS = int(os.getenv("CHAT_CONTEXT_CHARS", "34000"))
 
 
 def numbered_excerpt(content: str, start_line: int, terms: Set[str], cap: int) -> str:
@@ -669,10 +670,12 @@ async def stream_repo_chat(
             elif provider == "openai":
                 async with client.stream(
                     "POST",
-                    "https://api.openai.com/v1/chat/completions",
+                    f"{llm_cfg['base_url']}/chat/completions",
                     headers={"Authorization": f"Bearer {llm_cfg['api_key']}"},
                     json={"model": model, "messages": messages_payload, "stream": True, "temperature": 0.1},
                 ) as resp:
+                    if resp.status_code == 429:
+                        raise RuntimeError("the AI service is busy (free-tier rate limit). Please try again in a minute.")
                     resp.raise_for_status()
                     async for line in resp.aiter_lines():
                         if not line.startswith("data: "):
@@ -681,7 +684,8 @@ async def stream_repo_chat(
                         if raw == "[DONE]":
                             break
                         data = json.loads(raw)
-                        token = data.get("choices", [{}])[0].get("delta", {}).get("content", "")
+                        choices = data.get("choices") or [{}]
+                        token = (choices[0].get("delta") or {}).get("content") or ""
                         if token:
                             full_answer.append(token)
                             yield f"data: {json.dumps({'type': 'token', 'text': token})}\n\n"

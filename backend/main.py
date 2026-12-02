@@ -8,20 +8,24 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Any, Dict, List, Optional
-from redis import Redis
-from rq import Queue
+import threading
 from sqlalchemy.orm import Session
 
-from api.chat import retrieve_top_chunks, stream_repo_chat
-from api.onboarding import get_or_build_onboarding
-from api.db import get_db, init_db
-from api.embeddings import embed_texts, get_embedding_config
-from api.models import Repository, RepoComponent, RepoChunk, RepoEdge, RepoFile
-from api.worker import process_repository_job
+from backend.chat import retrieve_top_chunks, stream_repo_chat
+from backend.onboarding import get_or_build_onboarding
+from backend.db import get_db, init_db
+from backend.embeddings import embed_texts, get_embedding_config
+from backend.models import Repository, RepoComponent, RepoChunk, RepoEdge, RepoFile
+from backend.worker import process_repository_job
 
 load_dotenv()
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+# How indexing jobs run:
+#   rq      - Redis queue + `rq worker` (default, local dev)
+#   thread  - background thread inside the API (single always-on server, no Redis)
+#   request - the browser calls POST /repos/{id}/index, which runs the job in that request (serverless, e.g. Vercel)
+JOB_MODE = os.getenv("JOB_MODE", "rq").strip().lower()
 CORS_ORIGINS = [
     origin.strip()
     for origin in os.getenv(
@@ -129,10 +133,19 @@ def create_repo(payload: CreateRepoRequest, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(repo)
 
+    if JOB_MODE == "request":
+        return {"repo_id": repo.id, "name": repo.name, "url": repo.url, "start_indexing": True}
+
     try:
-        redis_conn = Redis.from_url(REDIS_URL)
-        q = Queue("default", connection=redis_conn)
-        q.enqueue(process_repository_job, repo.id, job_timeout=300)
+        if JOB_MODE == "thread":
+            threading.Thread(target=process_repository_job, args=(repo.id,), daemon=True).start()
+        else:
+            from redis import Redis
+            from rq import Queue
+
+            redis_conn = Redis.from_url(REDIS_URL)
+            q = Queue("default", connection=redis_conn)
+            q.enqueue(process_repository_job, repo.id, job_timeout=300)
     except Exception as exc:
         raise HTTPException(
             status_code=500,
@@ -140,6 +153,22 @@ def create_repo(payload: CreateRepoRequest, db: Session = Depends(get_db)):
         )
 
     return {"repo_id": repo.id, "name": repo.name, "url": repo.url}
+
+
+@app.post("/repos/{repo_id}/index")
+def run_index(repo_id: str, db: Session = Depends(get_db)):
+    """Runs the indexing job inside this request (JOB_MODE=request). The browser polls /status meanwhile."""
+    if JOB_MODE != "request":
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Not available in this mode."})
+    repo = db.query(Repository).filter(Repository.id == repo_id).first()
+    if not repo:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Repository job not found."})
+    if repo.stage != "cloning" or (repo.progress or 0) > 5:
+        # Already started or finished: don't run the same job twice.
+        return {"repo_id": repo.id, "stage": repo.stage}
+    db.close()
+    process_repository_job(repo_id)
+    return {"repo_id": repo_id, "stage": "finished"}
 
 
 @app.get("/repos/{repo_id}/status")

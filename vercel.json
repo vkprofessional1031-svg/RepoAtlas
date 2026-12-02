@@ -1,0 +1,14 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "functions": {
+    "api/index.py": {
+      "maxDuration": 300,
+      "excludeFiles": "{node_modules/**,src/**,dist/**,public/**,screenshots/**,backend/tests/**,**/__pycache__/**}"
+    }
+  },
+  "rewrites": [
+    { "source": "/repos/:path*", "destination": "/api/index" },
+    { "source": "/repos", "destination": "/api/index" }
+  ]
+}

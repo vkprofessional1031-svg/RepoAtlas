@@ -5,7 +5,7 @@ No database, Redis or Ollama needed.
 """
 from types import SimpleNamespace as NS
 
-from api.chat import compute_flow_node_ids, numbered_excerpt, dependents_section, extract_citations_from_answer, select_diverse
+from backend.chat import compute_flow_node_ids, numbered_excerpt, dependents_section, extract_citations_from_answer, select_diverse
 
 
 def chunk(path, start, end, comp, ctype="function", sym="x"):

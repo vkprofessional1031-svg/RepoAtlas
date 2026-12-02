@@ -202,9 +202,16 @@ export const apiClient = {
   },
 
   createRepo(url: string) {
-    return apiFetch<{ repo_id: string; name: string; url: string }>('/repos', {
+    return apiFetch<{ repo_id: string; name: string; url: string; start_indexing?: boolean }>('/repos', {
       method: 'POST',
       body: JSON.stringify({ url }),
+    });
+  },
+
+  // Serverless hosting: indexing runs inside this long request while the app polls /status.
+  startIndexing(repoId: string) {
+    return apiFetch<{ repo_id: string; stage: string }>(`/repos/${encodeURIComponent(repoId)}/index`, {
+      method: 'POST',
     });
   },
 

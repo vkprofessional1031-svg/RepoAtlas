@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime, timezone
 from sqlalchemy import Column, String, Integer, Boolean, Text, DateTime, ForeignKey, JSON
 from pgvector.sqlalchemy import Vector
-from api.db import Base
+from backend.db import Base
 
 
 class Repository(Base):

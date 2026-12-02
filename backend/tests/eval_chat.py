@@ -3,8 +3,8 @@
 Needs the full stack running (docker compose, uvicorn, rq worker, Ollama).
 Run from the project root:
 
-    api/.venv/bin/python -m api.tests.eval_chat               # indexes taxonomy, then tests
-    api/.venv/bin/python -m api.tests.eval_chat --repo-id ID  # reuse an indexed repo
+    api/.venv/bin/python -m backend.tests.eval_chat               # indexes taxonomy, then tests
+    api/.venv/bin/python -m backend.tests.eval_chat --repo-id ID  # reuse an indexed repo
 
 Prints PASS/FAIL per check and exits non-zero if anything fails.
 """
@@ -163,5 +163,5 @@ if __name__ == "__main__":
         sys.exit(
             "Could not reach the API at http://localhost:8000.\n"
             "Start it in its own terminal first:\n"
-            "  api/.venv/bin/uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload"
+            "  api/.venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload"
         )

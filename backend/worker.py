@@ -1,20 +1,22 @@
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from dotenv import load_dotenv
-from api.db import SessionLocal, init_db
-from api.models import Repository, RepoComponent, RepoChunk, RepoEdge, RepoFile
-from api.parser import parse_file, should_skip_path
-from api.graph_builder import build_architecture_graph, detect_tech_stack
-from api.embeddings import embed_texts, get_embedding_config
+from backend.db import SessionLocal, init_db
+from backend.models import Repository, RepoComponent, RepoChunk, RepoEdge, RepoFile
+from backend.parser import parse_file, should_skip_path
+from backend.graph_builder import build_architecture_graph, detect_tech_stack
+from backend.embeddings import embed_texts, get_embedding_config
 
 load_dotenv()
 
-MAX_REPO_SIZE_BYTES = 200 * 1024 * 1024  # 200MB
+MAX_REPO_SIZE_MB = int(os.getenv("MAX_REPO_SIZE_MB", "200"))
+MAX_REPO_SIZE_BYTES = MAX_REPO_SIZE_MB * 1024 * 1024
 
 
 def _update_repo_status(
@@ -74,6 +76,47 @@ def _check_github_metadata(owner_repo: str) -> Dict[str, Any]:
     return {"ok": True, "data": {}}
 
 
+def _download_tarball(owner_repo: str, branch: str, dest: Path) -> Optional[str]:
+    """Download and extract a GitHub repo archive into `dest`. Returns an error message or None."""
+    token = os.getenv("GITHUB_TOKEN", "").strip()
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "RepoAtlas/1.0"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    archive = dest.parent / "repo.tar.gz"
+    try:
+        with httpx.Client(timeout=120.0, follow_redirects=True) as client:
+            with client.stream("GET", f"https://api.github.com/repos/{owner_repo}/tarball/{branch or 'HEAD'}", headers=headers) as resp:
+                if resp.status_code == 404:
+                    return "Repository is private or does not exist on GitHub."
+                if resp.status_code != 200:
+                    return f"Failed to download repository (HTTP {resp.status_code})."
+                size = 0
+                with open(archive, "wb") as fh:
+                    for part in resp.iter_bytes():
+                        size += len(part)
+                        if size > MAX_REPO_SIZE_BYTES:
+                            return f"Repository exceeds the {MAX_REPO_SIZE_MB}MB limit."
+                        fh.write(part)
+        extract_dir = dest.parent / "extract"
+        with tarfile.open(archive, "r:gz") as tar:
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(extract_dir, filter="data")
+            else:
+                for member in tar.getmembers():
+                    target = (extract_dir / member.name).resolve()
+                    if not str(target).startswith(str(extract_dir.resolve())) or member.issym() or member.islnk():
+                        continue
+                    tar.extract(member, extract_dir)
+        roots = [p for p in extract_dir.iterdir() if p.is_dir()]
+        if len(roots) != 1:
+            return "Downloaded archive had an unexpected layout."
+        roots[0].rename(dest)
+        archive.unlink(missing_ok=True)
+        return None
+    except Exception as exc:
+        return f"Failed to download repository: {str(exc)[:200]}"
+
+
 def process_repository_job(repo_id: str):
     init_db()
     db = SessionLocal()
@@ -117,7 +160,7 @@ def process_repository_job(repo_id: str):
                 repo,
                 "error",
                 0,
-                f"Repository exceeds the 200MB limit ({round(size_kb / 1024, 1)}MB).",
+                f"Repository exceeds the {MAX_REPO_SIZE_MB}MB limit ({round(size_kb / 1024, 1)}MB).",
                 error_code="too_large",
             )
             return
@@ -131,49 +174,58 @@ def process_repository_job(repo_id: str):
         if token and clone_url.startswith("https://github.com/"):
             clone_url = clone_url.replace("https://github.com/", f"https://x-access-token:{token}@github.com/", 1)
 
-        env = os.environ.copy()
-        env["GIT_TERMINAL_PROMPT"] = "0"
+        if not shutil.which("git") or os.getenv("REPO_FETCH") == "tarball":
+            # Serverless hosts (e.g. Vercel) have no git: download the source archive instead.
+            err = _download_tarball(repo.name, repo.branch, temp_dir / "repo")
+            if err:
+                code = "private_repo" if "private" in err.lower() else "invalid_url"
+                _update_repo_status(db, repo, "error", 0, err, error_code=code)
+                return
+        else:
+            env = os.environ.copy()
+            env["GIT_TERMINAL_PROMPT"] = "0"
 
-        proc = subprocess.run(
-            ["git", "clone", "--depth", "1", clone_url, str(temp_dir / "repo")],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            env=env,
-        )
+            proc = subprocess.run(
+                ["git", "clone", "--depth", "1", clone_url, str(temp_dir / "repo")],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                env=env,
+            )
 
-        if proc.returncode != 0:
-            stderr = (proc.stderr or "").lower()
-            if "authentication failed" in stderr or "repository not found" in stderr or "could not read username" in stderr:
-                _update_repo_status(
-                    db,
-                    repo,
-                    "error",
-                    0,
-                    "Repository is private or does not exist on GitHub.",
-                    error_code="private_repo",
-                )
-            else:
-                _update_repo_status(
-                    db,
-                    repo,
-                    "error",
-                    0,
-                    f"Failed to clone repository: {(proc.stderr or 'git error').strip()[:200]}",
-                    error_code="invalid_url",
-                )
-            return
+            if proc.returncode != 0:
+                stderr = (proc.stderr or "").lower()
+                if "authentication failed" in stderr or "repository not found" in stderr or "could not read username" in stderr:
+                    _update_repo_status(
+                        db,
+                        repo,
+                        "error",
+                        0,
+                        "Repository is private or does not exist on GitHub.",
+                        error_code="private_repo",
+                    )
+                else:
+                    _update_repo_status(
+                        db,
+                        repo,
+                        "error",
+                        0,
+                        f"Failed to clone repository: {(proc.stderr or 'git error').strip()[:200]}",
+                        error_code="invalid_url",
+                    )
+                return
 
         repo_path = temp_dir / "repo"
 
-        branch_proc = subprocess.run(
-            ["git", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True,
-            text=True,
-        )
-        if branch_proc.returncode == 0 and branch_proc.stdout.strip():
-            repo.branch = branch_proc.stdout.strip()
-            db.commit()
+        if (repo_path / ".git").exists():
+            branch_proc = subprocess.run(
+                ["git", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True,
+                text=True,
+            )
+            if branch_proc.returncode == 0 and branch_proc.stdout.strip():
+                repo.branch = branch_proc.stdout.strip()
+                db.commit()
 
         dir_size = _get_dir_size(repo_path)
         if dir_size > MAX_REPO_SIZE_BYTES:
@@ -182,7 +234,7 @@ def process_repository_job(repo_id: str):
                 repo,
                 "error",
                 0,
-                f"Cloned repository size ({round(dir_size / (1024 * 1024), 1)}MB) exceeds 200MB limit.",
+                f"Cloned repository size ({round(dir_size / (1024 * 1024), 1)}MB) exceeds the {MAX_REPO_SIZE_MB}MB limit.",
                 error_code="too_large",
             )
             return

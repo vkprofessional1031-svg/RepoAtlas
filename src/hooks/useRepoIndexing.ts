@@ -72,6 +72,10 @@ export function useRepoIndexing(notify: (msg: string) => void, setScreen: (s: st
 
     try {
       const created = await apiClient.createRepo(urlToMap);
+      if (created.start_indexing) {
+        // Not awaited: progress comes from status polling. Errors are reported through the status too.
+        apiClient.startIndexing(created.repo_id).catch(() => undefined);
+      }
       setActiveRepoId(created.repo_id);
       setActiveRepoName(created.name);
     } catch (err) {

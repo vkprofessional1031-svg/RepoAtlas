@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
-from api.embeddings import get_llm_config
+from backend.embeddings import get_llm_config, post_with_retry
 
 logger = logging.getLogger("repoatlas.onboarding")
 
@@ -267,16 +267,19 @@ def _llm_json(system: str, user: str) -> Optional[Dict[str, Any]]:
                 r.raise_for_status()
                 text = r.json().get("message", {}).get("content", "")
             elif cfg["provider"] == "openai":
-                r = client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {cfg['api_key']}"},
-                    json={
-                        "model": cfg["model"],
-                        "temperature": 0,
-                        "response_format": {"type": "json_object"},
-                        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                    },
-                )
+                body = {
+                    "model": cfg["model"],
+                    "temperature": 0,
+                    "response_format": {"type": "json_object"},
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                }
+                url = f"{cfg['base_url']}/chat/completions"
+                headers = {"Authorization": f"Bearer {cfg['api_key']}"}
+                r = post_with_retry(client, url, headers=headers, json=body)
+                if r.status_code == 400:
+                    # Some OpenAI-compatible providers don't support JSON mode; the prompt already asks for JSON.
+                    body.pop("response_format")
+                    r = post_with_retry(client, url, headers=headers, json=body)
                 r.raise_for_status()
                 text = r.json()["choices"][0]["message"]["content"]
             else:
@@ -389,7 +392,7 @@ def build_onboarding(
 
 def get_or_build_onboarding(db, repo, refresh: bool = False) -> Dict[str, Any]:
     """Cached per repository in repo.graph_data["onboarding"]; built on first request."""
-    from api.models import RepoComponent, RepoEdge, RepoFile
+    from backend.models import RepoComponent, RepoEdge, RepoFile
 
     cached = (repo.graph_data or {}).get("onboarding")
     if cached and not refresh and cached.get("version") == ONBOARDING_VERSION:
